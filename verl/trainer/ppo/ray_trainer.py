@@ -247,6 +247,10 @@ def compute_advantage(
         data.batch["returns"] = returns
     else:
         # handle all other adv estimator type other than GAE and GRPO
+        # WSPO: register driver-side before the lookup. The estimator runs here,
+        # the loss runs in the workers; each process needs its own registration.
+        if str(adv_estimator) == "wspo":
+            import recipe.wspo.code.core_algos  # noqa: F401
         adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
         adv_kwargs = {
             "token_level_rewards": data.batch["token_level_rewards"],
@@ -279,6 +283,14 @@ def compute_advantage(
         advantages, returns = adv_estimator_fn(**adv_kwargs)
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+        # WSPO: the estimator contract returns only two tensors, but the WSPO band is
+        # a per-trajectory quantity built from the same whole-batch group statistics.
+        # Stamp it here so it travels with its rows. Inert for every other estimator.
+        if str(adv_estimator) == "wspo":
+            from recipe.wspo.code import core_algos as _wspo_ca
+            _eps_pos, _eps_neg = _wspo_ca.pop_last_bands()
+            data.batch["wspo_eps_pos"] = _eps_pos
+            data.batch["wspo_eps_neg"] = _eps_neg
     return data
 
 

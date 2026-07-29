@@ -1,0 +1,271 @@
+"""
+WSPO Core Algorithms — self-contained recipe module.
+
+Registers, with veRL:
+  * advantage estimator "wspo"  — A_tau = (R - Rbar(g)) / R_maxres(dom),  and, as a
+    side effect, the per-trajectory clip half-widths eps_tau^+ / eps_tau^- of the
+    nWSPO-H / nWSPO-H-W2D band, together with the d~(dom) EMA state.
+  * policy loss      "wspo"     — clip(s_tau, 1 +/- eps_tau^{sign A_tau}) * A_tau,
+    with s_tau the token-mean policy ratio.
+
+Usage:
+    import recipe.wspo.code.core_algos          # registers both
+    algorithm.adv_estimator=wspo
+    actor_rollout_ref.actor.policy_loss.loss_mode=wspo
+
+The band is computed DRIVER-SIDE (the advantage estimator sees whole prompt groups via
+`index`), which is what the H form requires: p_g and d_hat(g) are group statistics and are
+a different estimator on a mini-batch fragment.
+
+‼ REWARD ENCODING. This host's reward function returns {0.0, 1.0}. The WSPO band is defined
+on the group ACCURACY p_g, and its shape functions are d_hat = 4 p (1-p) (max 1 at p=1/2).
+We therefore read p_g as the group MEAN REWARD directly. Under the {-1,+1} encoding used by
+the original WSPO tree the same p_g is (Rbar+1)/2. Deriving p from accuracy keeps the band
+numerically IDENTICAL at equal accuracy across both encodings, so the calibrated delta_H and
+gamma* transfer unchanged. Do not "simplify" this to E|R-Rbar|: that quantity is 2p(1-p)
+under {0,1} and 4p(1-p) under {-1,+1}, i.e. encoding-dependent, and would silently rescale
+the band by 2x.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import defaultdict
+from typing import Any, Optional
+
+import numpy as np
+import torch
+
+from verl.trainer.ppo.core_algos import agg_loss, register_adv_est, register_policy_loss
+
+__all__ = ["compute_wspo_advantage", "compute_policy_loss_wspo", "pop_last_bands"]
+
+_EPS = 1e-8
+K_WARMUP = 9          # ‼ declared a priori, never swept
+GAMMA_INIT = 0.5
+
+
+# ---------------------------------------------------------------------------
+# d~(dom) EMA state — driver-side, one process, persists across steps
+# ---------------------------------------------------------------------------
+class _DtildeState:
+    """EMA of d_hat(dom) with the K-step warm-up ramp on gamma."""
+
+    def __init__(self, gamma_star: float):
+        self.gamma_star = float(gamma_star)
+        self.val: dict[int, float] = {}
+        self.acount: dict[int, int] = {}
+
+    def _gamma(self, a: int) -> float:
+        if a <= 1:
+            return 0.0
+        return GAMMA_INIT + (self.gamma_star - GAMMA_INIT) * min(1.0, (a - 2) / (K_WARMUP - 1))
+
+    def step(self, obs: dict[int, float]) -> dict[int, float]:
+        out = {}
+        for d, dh in obs.items():
+            a = self.acount.get(d, 0) + 1
+            self.acount[d] = a
+            if a == 1:
+                self.val[d] = float(dh)          # a=1: state IS the observation
+            else:
+                g = self._gamma(a)
+                self.val[d] = (1.0 - g) * float(dh) + g * self.val[d]
+            out[d] = self.val[d]
+        return out
+
+    def as_dict(self) -> dict:
+        return {"gamma_star": self.gamma_star, "val": self.val, "acount": self.acount}
+
+
+_H_STATE: Optional[_DtildeState] = None
+_LAST_BANDS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+_LAST_DIAG: dict[str, float] = {}
+
+
+def pop_last_bands():
+    """Hand the per-traj half-widths to the trainer for stamping onto the batch."""
+    global _LAST_BANDS
+    if _LAST_BANDS is None:
+        raise RuntimeError("[WSPO] no bands computed; adv_estimator=wspo must run first")
+    b = _LAST_BANDS
+    _LAST_BANDS = None
+    return b
+
+
+def last_diagnostics() -> dict[str, float]:
+    return dict(_LAST_DIAG)
+
+
+# ---------------------------------------------------------------------------
+# advantage estimator + band
+# ---------------------------------------------------------------------------
+@register_adv_est("wspo")
+def compute_wspo_advantage(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    config: Optional[Any] = None,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A_tau = (R - Rbar(g)) / R_maxres(dom); also builds eps_tau^{+,-}.
+
+    Returns (advantages, returns) broadcast to [B, L]; the band is stashed for the
+    trainer to stamp (the estimator contract allows only two return values).
+    """
+    global _H_STATE, _LAST_BANDS, _LAST_DIAG
+
+    # ---- knobs (env, so the run script is the single source of truth) -----
+    delta_pos = float(os.environ["WSPO_DELTA_POS"])
+    delta_neg = float(os.environ["WSPO_DELTA_NEG"])
+    gamma_star = float(os.environ.get("WSPO_GAMMA", "0.80"))
+    qfloor = os.environ.get("WSPO_QFLOOR", "1") == "1"      # 1 => H-W2D, 0 => H
+
+    R = token_level_rewards.sum(dim=-1).to(torch.float64)   # [B]
+    B = R.shape[0]
+    dev = R.device
+
+    # ---- group ids -> contiguous, and the domain map (D=1 here) -----------
+    uniq = {u: i for i, u in enumerate(dict.fromkeys(index.tolist()))}
+    uid = torch.tensor([uniq[u] for u in index.tolist()], dtype=torch.long, device=dev)
+    G = len(uniq)
+    dom = torch.zeros(B, dtype=torch.long, device=dev)      # single domain
+    D = 1
+
+    # ‼ whole-group requirement: p_g on a fragment is a different estimator.
+    n_g = torch.bincount(uid, minlength=G)
+    assert int(n_g.min()) == int(n_g.max()), (
+        f"[WSPO] fragmentary groups (n_g in [{int(n_g.min())},{int(n_g.max())}]). "
+        "The band needs every rollout of a group in the same reduction unit."
+    )
+
+    # ---- group / domain statistics ---------------------------------------
+    Rbar_g = torch.bincount(uid, weights=R, minlength=G) / n_g.clamp(min=1)     # [G]
+    n_dom = torch.bincount(dom, minlength=D).clamp(min=1)
+    Rbar_dom = torch.bincount(dom, weights=R, minlength=D) / n_dom              # [D]
+
+    # R_maxres(dom) = max_{tau in dom} |R - Rbar(dom)|
+    absdev_dom = (R - Rbar_dom[dom]).abs()
+    R_maxres = torch.zeros(D, dtype=torch.float64, device=dev)
+    R_maxres.scatter_reduce_(0, dom, absdev_dom, reduce="amax", include_self=True)
+    R_maxres = R_maxres.clamp(min=_EPS)
+
+    # ---- p from ACCURACY (see module docstring on reward encoding) --------
+    p_g = Rbar_g.clamp(0.0, 1.0)                                               # [G]
+    p_dom = Rbar_dom.clamp(0.0, 1.0)                                           # [D]
+
+    q_g = torch.clamp(p_g, min=0.5) if qfloor else p_g
+    dtil_g = 4.0 * q_g * (1.0 - q_g)                                           # [G]
+    dhat_dom = 4.0 * p_dom * (1.0 - p_dom)                                     # [D]
+
+    # ---- d~(dom) EMA ------------------------------------------------------
+    if _H_STATE is None:
+        _H_STATE = _DtildeState(gamma_star)
+        sin = os.environ.get("WSPO_STATE_IN", "")
+        if sin and os.path.exists(sin):
+            import json
+            st = json.load(open(sin))
+            _H_STATE.val = {int(k): float(v) for k, v in st["val"].items()}
+            _H_STATE.acount = {int(k): int(v) for k, v in st["acount"].items()}
+            print(f"[WSPO] d~ state RESTORED from {sin}: {_H_STATE.acount}", flush=True)
+        else:
+            print(f"[WSPO] d~ state FRESH gamma*={gamma_star} K={K_WARMUP}", flush=True)
+    present = torch.bincount(dom, minlength=D) > 0
+    dt_now = _H_STATE.step({int(i): float(dhat_dom[i]) for i in range(D) if bool(present[i])})
+    dt_vec = torch.tensor([dt_now.get(i, 1.0) for i in range(D)], dtype=torch.float64, device=dev)
+
+    # ---- the band ---------------------------------------------------------
+    c_tau = dt_vec[dom] * dtil_g[uid]                                          # [B]
+    eps_pos = (c_tau * delta_pos).to(torch.float32)
+    eps_neg = (c_tau * delta_neg).to(torch.float32)
+    _LAST_BANDS = (eps_pos, eps_neg)
+
+    # ---- advantage (variant III) -----------------------------------------
+    adv_tau = ((R - Rbar_g[uid]) / R_maxres[dom]).to(torch.float32)            # [B]
+
+    nz = dtil_g[uid] > 0
+    _LAST_DIAG = {
+        "wspo/d_tilde_dom": float(dt_vec[0]),
+        "wspo/d_hat_dom": float(dhat_dom[0]),
+        "wspo/R_maxres_dom": float(R_maxres[0]),
+        "wspo/c_tau_mean": float(c_tau.mean()),
+        "wspo/eps_tau_pos_mean": float(eps_pos.mean()),
+        "wspo/eps_tau_neg_mean": float(eps_neg.mean()),
+        "wspo/p_g_mean": float(p_g.mean()),
+        "wspo/d_tilde_g_mean": float(dtil_g.mean()),
+        "wspo/n_groups": float(G),
+        "wspo/n_g": float(int(n_g.min())),
+        "wspo/frac_groups_below_half": float((p_g < 0.5).to(torch.float64).mean()),
+        "wspo/adv_abs_mean": float(adv_tau.abs().mean()),
+    }
+    if (sd := os.environ.get("WSPO_STATE_OUT", "")):
+        import json
+        os.makedirs(os.path.dirname(sd), exist_ok=True)
+        json.dump(_H_STATE.as_dict(), open(sd, "w"))
+
+    advantages = adv_tau.unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+
+# ---------------------------------------------------------------------------
+# policy loss
+# ---------------------------------------------------------------------------
+@register_policy_loss("wspo")
+def compute_policy_loss_wspo(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[Any] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """clip(s_tau, 1 +/- eps_tau^{sign A}) * A_tau, s_tau the token-mean ratio."""
+    assert config is not None
+    bands = getattr(config, "wspo_bands", None)
+    assert bands is not None, (
+        "[WSPO] per-trajectory bands absent. They are captured in the loss front-end "
+        "BEFORE the field select(); loss_mode=wspo requires that hook."
+    )
+    dev, dt = log_prob.device, log_prob.dtype
+    eps_pos = bands["eps_pos"].to(device=dev, dtype=dt)
+    eps_neg = bands["eps_neg"].to(device=dev, dtype=dt)
+
+    mask = response_mask.to(dt)
+    seq_len = mask.sum(dim=-1).clamp(min=1.0)
+
+    log_ratio = torch.clamp(log_prob - old_log_prob, -20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    if rollout_is_weights is not None:
+        ratio = ratio * rollout_is_weights
+    s_tau = (ratio * mask).sum(dim=-1) / seq_len                     # token-mean ratio
+
+    adv_tau = (advantages * mask).sum(dim=-1) / seq_len              # per-traj advantage
+    eps_tau = torch.where(adv_tau > 0, eps_pos, eps_neg)             # sign of ADVANTAGE
+
+    s_clipped = torch.clamp(s_tau, 1.0 - eps_tau, 1.0 + eps_tau)
+    ell_tau = s_clipped * adv_tau
+
+    pg_losses = (-ell_tau).unsqueeze(-1).expand_as(mask)
+    pg_loss = agg_loss(loss_mat=pg_losses, loss_mask=response_mask,
+                       loss_agg_mode=loss_agg_mode, **getattr(config, "global_batch_info", {}))
+
+    with torch.no_grad():
+        drift = s_tau - 1.0
+        binds = drift.abs() > eps_tau
+        pos, neg = adv_tau > 0, adv_tau < 0
+        f = lambda m: float(m.to(dt).mean()) if m.any() else 0.0
+        metrics = {
+            "wspo/cf_pos": f(binds[pos]) if pos.any() else 0.0,
+            "wspo/cf_neg": f(binds[neg]) if neg.any() else 0.0,
+            "wspo/cf_all": f(binds),
+            "wspo/eps_tau_mean": float(eps_tau.mean()),
+            "wspo/s_tau_mean": float(s_tau.mean()),
+            "wspo/drift_abs_mean": float(drift.abs().mean()),
+            "wspo/adv_tau_mean": float(adv_tau.mean()),
+            "wspo/delta_eff_mean": float((s_clipped - 1.0).mean()),
+            "ppo_kl": float((-log_ratio * mask).sum() / mask.sum().clamp(min=1)),
+        }
+        for k, v in last_diagnostics().items():
+            metrics[k] = v
+    return pg_loss, metrics

@@ -83,6 +83,19 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics = {}
 
     # select fields and convert to padded tensor
+    # WSPO: the per-trajectory band half-widths are plain [B] tensors and would be
+    # dropped by the field select below. Capture them first (same idiom as the
+    # global_batch_info assignment above). Inert for every other loss_mode.
+    if config.policy_loss.get("loss_mode", "vanilla") == "wspo":
+        import recipe.wspo.code.core_algos  # noqa: F401  (registers 'wspo')
+        assert "wspo_eps_pos" in data and "wspo_eps_neg" in data, (
+            "[WSPO] band tensors absent from batch; algorithm.adv_estimator=wspo must run"
+        )
+        config.wspo_bands = {
+            "eps_pos": data["wspo_eps_pos"],
+            "eps_neg": data["wspo_eps_neg"],
+        }
+
     fields = ["response_mask", "old_log_probs", "advantages"]
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
