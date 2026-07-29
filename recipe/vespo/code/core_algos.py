@@ -151,7 +151,20 @@ def compute_policy_loss_vespo(
     # This is exactly what we want!
     loss_mat = -phi_token * advantages * log_prob
 
-    pg_loss = agg_loss(loss_mat, response_mask, loss_agg_mode)
+    # NOTE (migration to the engine-worker stack): normalise over the GLOBAL batch,
+    # exactly like every upstream policy loss does via `**config.global_batch_info`.
+    # `verl/workers/utils/losses.py:ppo_loss` fills `config.global_batch_info` in place
+    # (dp_size / batch_num_tokens / global_batch_size / loss_scale_factor) immediately
+    # before calling us. The new megatron engine returns `loss * num_micro_batch`
+    # (verl/workers/engine/megatron/transformer_impl.py:1126) to cancel Megatron's
+    # internal `output_tensor /= num_microbatches`; a loss normalised over the LOCAL
+    # micro-batch (the pre-migration behaviour, which was correct on the deleted legacy
+    # MegatronPPOActor because that one did NOT pre-multiply) therefore comes out exactly
+    # `num_micro_batch` times too large — and node-count dependent, which would also break
+    # 8-node vs 16-node reproducibility. Falls back to {} (= old local token-mean) when the
+    # caller does not populate the field, e.g. in unit tests.
+    _global_batch_info = getattr(config, "global_batch_info", None) or {}
+    pg_loss = agg_loss(loss_mat, response_mask, loss_agg_mode, **_global_batch_info)
     # pg_loss = agg_loss(loss_mat, response_mask, "seq-mean-token-mean")
 
     # 10. Metrics
