@@ -345,7 +345,8 @@ ray job submit --no-wait \
     trainer.experiment_name="${exp_name}" \
     trainer.val_before_train=True \
     trainer.default_local_dir=/mnt/public_02/lichang93/jd_b200/vespo_dev/checkpoints/$PROJECT_NAME/$exp_name \
-    trainer.save_freq="${test_freq}" \
+    trainer.save_freq=100 \
+    +trainer.max_ckpt_to_keep=3 \
     trainer.test_freq="${test_freq}" \
     trainer.total_epochs=1 \
     trainer.resume_mode=auto \
