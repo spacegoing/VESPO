@@ -16,4 +16,8 @@ FROM registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2
 COPY . /opt/VESPO
 RUN pip install --no-deps --no-build-isolation -e /opt/VESPO
 
+# Runtime deps missing from the base image (reward_function.py hard-imports math_verify).
+# Pulled from the tsinghua PyPI mirror (China box).
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple math-verify
+
 WORKDIR /opt/VESPO
