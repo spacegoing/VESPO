@@ -87,14 +87,15 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     # dropped by the field select below. Capture them first (same idiom as the
     # global_batch_info assignment above). Inert for every other loss_mode.
     if config.policy_loss.get("loss_mode", "vanilla") == "wspo":
-        import recipe.wspo.code.core_algos  # noqa: F401  (registers 'wspo')
+        import recipe.wspo.code.core_algos  # registers 'wspo' + band handoff
         assert "wspo_eps_pos" in data and "wspo_eps_neg" in data, (
             "[WSPO] band tensors absent from batch; algorithm.adv_estimator=wspo must run"
         )
-        config.wspo_bands = {
-            "eps_pos": data["wspo_eps_pos"],
-            "eps_neg": data["wspo_eps_neg"],
-        }
+        # Hand off via the recipe module, not via a config attribute: BaseConfig
+        # freezes a field once set, so an attribute write raises on micro-batch 2.
+        recipe.wspo.code.core_algos.set_worker_bands(
+            data["wspo_eps_pos"], data["wspo_eps_neg"]
+        )
 
     fields = ["response_mask", "old_log_probs", "advantages"]
     if "rollout_is_weights" in data:

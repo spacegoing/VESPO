@@ -79,8 +79,30 @@ class _DtildeState:
 
 
 _H_STATE: Optional[_DtildeState] = None
+# Worker-side handoff for the per-traj band. The loss front-end sets it and the loss
+# kernel consumes it on the same call stack in the same process. NOT a cross-process
+# channel, and deliberately not an attribute on verl's config: BaseConfig freezes a
+# field once it exists, so a per-micro-batch attribute write raises on the 2nd call.
+_WORKER_BANDS: Optional[dict] = None
 _LAST_BANDS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 _LAST_DIAG: dict[str, float] = {}
+
+
+def set_worker_bands(eps_pos, eps_neg) -> None:
+    """Called by the loss front-end, immediately before the loss kernel."""
+    global _WORKER_BANDS
+    _WORKER_BANDS = {"eps_pos": eps_pos, "eps_neg": eps_neg}
+
+
+def take_worker_bands() -> dict:
+    global _WORKER_BANDS
+    b = _WORKER_BANDS
+    assert b is not None, (
+        "[WSPO] band handoff empty: set_worker_bands() must run in the loss front-end "
+        "immediately before the kernel"
+    )
+    _WORKER_BANDS = None      # consume, so a stale band can never be reused silently
+    return b
 
 
 def pop_last_bands():
@@ -150,6 +172,15 @@ def compute_wspo_advantage(
     R_maxres.scatter_reduce_(0, dom, absdev_dom, reduce="amax", include_self=True)
     R_maxres = R_maxres.clamp(min=_EPS)
 
+    # ‼ p_g = Rbar_g is an ACCURACY only while R lies in [0,1]. Any penalty term that
+    #   pushes reward outside that range would make this silently wrong, and a clamp
+    #   would hide it. Fail loudly instead.
+    _rmin, _rmax = float(R.min()), float(R.max())
+    assert -1e-6 <= _rmin and _rmax <= 1.0 + 1e-6, (
+        f"[WSPO] reward outside [0,1] (min={_rmin}, max={_rmax}). p_g=Rbar_g is then not "
+        "an accuracy; the band would be silently mis-scaled. Fix the p extraction for the "
+        "actual reward range before running."
+    )
     # ---- p from ACCURACY (see module docstring on reward encoding) --------
     p_g = Rbar_g.clamp(0.0, 1.0)                                               # [G]
     p_dom = Rbar_dom.clamp(0.0, 1.0)                                           # [D]
@@ -222,11 +253,7 @@ def compute_policy_loss_wspo(
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """clip(s_tau, 1 +/- eps_tau^{sign A}) * A_tau, s_tau the token-mean ratio."""
     assert config is not None
-    bands = getattr(config, "wspo_bands", None)
-    assert bands is not None, (
-        "[WSPO] per-trajectory bands absent. They are captured in the loss front-end "
-        "BEFORE the field select(); loss_mode=wspo requires that hook."
-    )
+    bands = take_worker_bands()
     dev, dt = log_prob.device, log_prob.dtype
     eps_pos = bands["eps_pos"].to(device=dev, dtype=dt)
     eps_neg = bands["eps_neg"].to(device=dev, dtype=dt)
