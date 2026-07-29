@@ -16,7 +16,7 @@ LOSS_MODE="vespo"
 #TRAIN_FILE=${TRAIN_FILE:-"${RAY_DATA_HOME}/data/dapo-math-17k.parquet"}
 #TEST_FILE=${TEST_FILE:-"${RAY_DATA_HOME}/data/aime-2024.parquet"}
 
-DATA_ROOT="/mnt/public_02/lichang93/jd_b200/datasets/vespo"
+DATA_ROOT="/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered"  # pre-filtered: see prefilter_vespo_datasets.py + FILTER_MANIFEST.json
 TRAIN_FILE="${DATA_ROOT}/${DATASET}/train.parquet"
 TEST_FILE="[${DATA_ROOT}/aime25/test.parquet,${DATA_ROOT}/aime_2024/test.parquet]"
 
@@ -204,7 +204,7 @@ ray job submit --no-wait \
     data.max_prompt_length=${max_prompt_length} \
     data.max_response_length=${max_response_length} \
     data.train_batch_size=${train_prompt_bsz} \
-    data.filter_overlong_prompts=True \
+    data.filter_overlong_prompts=False \
     data.return_raw_chat=${return_raw_chat} \
     actor_rollout_ref.rollout.n=${n_resp_per_prompt} \
     algorithm.adv_estimator=${adv_estimator} \

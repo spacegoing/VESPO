@@ -73,7 +73,7 @@ MODEL_FULL="/mnt/public_02/lichang93/jd_b200/models/Qwen3-30B-A3B-Base"
 MODEL="qwen3-30b-a3b"
 
 # Data Configuration
-DATA_ROOT="/mnt/public_02/lichang93/jd_b200/datasets/vespo"
+DATA_ROOT="/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered"  # pre-filtered: see prefilter_vespo_datasets.py + FILTER_MANIFEST.json
 TRAIN_DATA_PATH="${DATA_ROOT}/${DATASET}/train.parquet"
 TEST_DATA_PATH="[${DATA_ROOT}/amc23/test.parquet,${DATA_ROOT}/aime25/test.parquet,${DATA_ROOT}/aime_2024/test.parquet]"
 
@@ -189,7 +189,7 @@ ray job submit --no-wait \
     data.max_prompt_length=$max_prompt_length \
     data.max_response_length=$max_response_length \
     +data.stale_iteration=0 \
-    data.filter_overlong_prompts=True \
+    data.filter_overlong_prompts=False \
     data.truncation='error' \
     +data.seed=42 \
     actor_rollout_ref.rollout.calculate_log_probs=True \
