@@ -237,6 +237,27 @@ class TaskRunner:
         from pprint import pprint
         from verl.utils.fs import copy_to_local
 
+        # Re-run the registry side-effect imports INSIDE the actor process.
+        #
+        # This is not redundant with the module-level imports at the top of this file.
+        # The driver starts as `python3 -m recipe.vespo.code.main_ppo`, so this module is
+        # `__main__`; cloudpickle then serialises TaskRunner **by value** (it cannot pickle
+        # a class from `__main__` by reference), and the actor process therefore never
+        # imports the module and never executes its top-level imports. The registries in
+        # the actor come up empty, and `RewardLoopManager.__init__` ->
+        # `resolve_reward_manager_cls` dies with
+        #   ValueError: Unknown reward manager: prime_loop
+        # (observed on rldev job pt-xd0vrh2g; the traceback's `repr=<main_ppo.TaskRunner ...>`
+        # — module "main_ppo", not "recipe.vespo.code.main_ppo" — is the by-value tell).
+        #
+        # Registering here covers the driver-side resolution. Engine/actor worker processes
+        # get their registrations independently: the worker class is imported by reference
+        # from recipe.vespo.code.megatron_workers (which imports core_algos), and reward
+        # worker processes load recipe/vespo/code/reward_function.py (which imports
+        # reward_loop_prime).
+        import recipe.vespo.code.core_algos  # noqa: F401
+        import recipe.vespo.code.reward_loop_prime  # noqa: F401
+
         print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
