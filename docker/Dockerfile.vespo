@@ -40,4 +40,22 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple math-
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
         --no-deps nvidia-modelopt pulp "scipy<1.17"
 
+# cupy: required by the NCCL checkpoint engine, which the fully-async recipe uses to push
+# weights from the trainer to the rollout replicas (async_training.checkpoint_engine.enable
+# is True in the composed yaml, on `dev` as well as here).
+# verl/checkpoint_engine/__init__.py imports each backend inside `try/except ImportError`, so
+# a missing cupy does not fail loudly at import — the "nccl" backend simply never lands in
+# CheckpointEngineRegistry, and the run dies much later with the misleading
+#   ValueError: Checkpoint engine nccl not registered
+# (observed on rldev job pt-5f1ehpli). The real cause is `import cupy as cp` at
+# verl/checkpoint_engine/nccl_checkpoint_engine.py:23.
+#
+# Version matters: cupy-cuda13x 14.x is built against numpy 2.x and aborts here with
+# "numpy.core.multiarray failed to import" against the image's pinned numpy 1.26.4.
+# 13.6.0 is the newest cuda13x wheel that still supports numpy 1.x. fastrlock is cupy's own
+# runtime dependency, added explicitly because of --no-deps.
+# Verified in-image: cupy 13.6.0, fastrlock 0.8.3, numpy 1.26.4, torch 2.11.0+cu130.
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --no-deps "cupy-cuda13x==13.6.0" fastrlock
+
 WORKDIR /opt/VESPO
