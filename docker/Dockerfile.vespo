@@ -20,4 +20,24 @@ RUN pip install --no-deps --no-build-isolation -e /opt/VESPO
 # Pulled from the tsinghua PyPI mirror (China box).
 RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple math-verify
 
+# nvidia-modelopt: NOT optional. megatron-bridge 0.5.2 imports it eagerly —
+#   megatron/bridge/__init__.py -> ... -> models/conversion/auto_bridge.py:35
+#   -> `from modelopt.torch.quantization.utils import is_quantized`
+# and verl reaches that chain from verl/workers/engine/megatron/transformer_impl.py:207
+# (`from verl.models.mcore.bridge import AutoBridge`) whenever megatron.use_mbridge=True,
+# which both VESPO run scripts set. Without it every actor worker dies in init_model with
+# `ModuleNotFoundError: No module named 'modelopt'` (observed 2026-07-29, job pt-00ip6gu0).
+#
+# --no-deps is REQUIRED: a plain `pip install nvidia-modelopt` resolves to
+#   PuLP, numpy 2.5.1, scipy, setuptools 81, nvidia-cudnn-cu13, nvidia-nccl-cu13
+# i.e. it would bump numpy across the 1.x/2.x boundary and swap the pinned cuDNN/NCCL out
+# from under torch 2.11 / vllm 0.24 / transformer_engine 2.16. Instead we add only the two
+# pure-python modules modelopt actually imports at module load (pulp via
+# modelopt/torch/opt/searcher.py, scipy via modelopt/torch/nas/algorithms.py), with scipy
+# pinned <1.17 so it stays numpy-1.x compatible.
+# Verified in-image afterwards: numpy 1.26.4, torch 2.11.0+cu130, vllm 0.24.0, TE import OK,
+# and the full `verl.models.mcore.bridge -> megatron.bridge -> modelopt` chain imports clean.
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --no-deps nvidia-modelopt pulp "scipy<1.17"
+
 WORKDIR /opt/VESPO
