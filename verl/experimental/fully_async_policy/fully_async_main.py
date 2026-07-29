@@ -31,6 +31,17 @@ from verl.trainer.ppo.utils import Role
 from verl.utils.device import auto_set_device
 from verl.utils.fs import copy_to_local
 
+# Import to register custom policy loss functions (vespo, etc.).
+# This import has side effects - it registers policy loss functions via decorators.
+# It covers the driver/TaskRunner/trainer/rollouter processes; training-worker
+# (DetachActorWorker) processes get the same registration via
+# actor_rollout_ref.model.external_lib in fully_async_ppo_megatron_trainer.yaml.
+try:
+    import recipe.vespo.code.core_algos  # noqa: F401
+except ImportError:
+    # If custom core_algos is not available, skip registration
+    pass
+
 
 @ray.remote(num_cpus=1)
 class FullyAsyncTaskRunner:

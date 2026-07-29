@@ -47,6 +47,19 @@ from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServer
 from verl.workers.rollout.replica import RolloutReplica
 from verl.workers.rollout.utils import update_prometheus_config
 
+# Import to register VESPO's custom reward managers ("prime_loop", etc.).
+# This import has side effects - it registers reward manager classes via decorators.
+# The rollouter actor process resolves the reward manager class by registry name when it
+# creates the RewardLoopManager (reward_loop.py: resolve_reward_manager_cls), so the
+# registration must have happened in *this* process beforehand. RewardLoopWorker actor
+# processes get the same registration as a side effect of loading the custom reward
+# function file (recipe.vespo.code.reward_function imports reward_loop_prime).
+try:
+    import recipe.vespo.code.reward_loop_prime  # noqa: F401
+except ImportError:
+    # If the custom reward manager is not available, skip registration
+    pass
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 

@@ -293,7 +293,6 @@ ray job submit --no-wait \
     custom_reward_function.name="math" \
     reward_model.reward_manager=prime_loop \
     reward_model.num_workers=32 \
-    reward_model.launch_reward_fn_async=False \
     +reward_model.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} \
     +reward_model.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len} \
     +reward_model.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor} \
@@ -305,6 +304,7 @@ ray job submit --no-wait \
     trainer.val_before_train=True \
     trainer.default_local_dir=/mnt/public_02/lichang93/jd_b200/vespo_dev/checkpoints/$PROJECT_NAME/$exp_name \
     trainer.save_freq="${test_freq}" \
+    trainer.test_freq="${test_freq}" \
     trainer.total_epochs=1 \
     trainer.resume_mode=auto \
     trainer.log_val_generations=10 \
@@ -312,10 +312,8 @@ ray job submit --no-wait \
     trainer.n_gpus_per_node="${NGPUS_PER_NODE}" \
     rollout.nnodes="${NNODES_ROLLOUT}" \
     rollout.n_gpus_per_node="${NGPUS_PER_NODE}" \
-    rollout.total_epochs=1 \
-    rollout.test_freq="${test_freq}" \
     async_training.staleness_threshold="${staleness_threshold}" \
     async_training.trigger_parameter_sync_step="${trigger_parameter_sync_step}" \
     async_training.require_batches="${require_batches}" \
     async_training.partial_rollout="${partial_rollout}" \
-    async_training.use_rollout_log_probs=True \
+    actor_rollout_ref.actor.use_rollout_log_probs=True \

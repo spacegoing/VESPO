@@ -26,8 +26,15 @@ The key insight from https://github.com/volcengine/verl/pull/4752:
 
 Usage:
     1. Import this file in your training script to register the "prime_loop" reward manager
+       (on the fully-async path this happens in the rollouter process via a guarded import in
+       verl/experimental/fully_async_policy/fully_async_rollouter.py, and in reward worker
+       processes via recipe.vespo.code.reward_function's import of this module)
     2. Set reward_model.reward_manager=prime_loop in your config
+       (migrated to reward.reward_manager.name by migrate_legacy_reward_impl)
     3. Set reward_model.num_workers=N to control the number of Ray actor workers
+       (migrated to reward.num_workers)
+    4. Optionally set reward_model.reward_kwargs.overlong_buffer_cfg.* and
+       reward_model.reward_kwargs.max_resp_len for the DAPO soft overlong penalty
 """
 
 import asyncio
@@ -160,7 +167,14 @@ class PrimeRewardManager(RewardManagerBase):
         reward_fn_key: (Legacy) Key for reward function (unused, for compatibility)
 
     Config options:
-        reward_model.num_workers: Number of Ray actor workers (default: 8)
+        reward.num_workers: Number of Ray actor workers (default: 16). After
+            migrate_legacy_reward_impl() this is filled from the legacy
+            reward_model.num_workers key; the legacy location is still honored
+            as a fallback for un-migrated (e.g. sync-path) configs.
+        reward.reward_kwargs.overlong_buffer_cfg / reward.reward_kwargs.max_resp_len:
+            Optional DAPO-style soft overlong length penalty, mirroring
+            verl.experimental.reward_loop.reward_manager.dapo. The legacy
+            reward_model.reward_kwargs location is honored as a fallback.
     """
 
     def __init__(
@@ -181,17 +195,45 @@ class PrimeRewardManager(RewardManagerBase):
         if tokenizer is None:
             raise TypeError("PrimeRewardManager requires `tokenizer`.")
 
-        super().__init__(config, tokenizer)
+        super().__init__(config, tokenizer, compute_score)
         self.compute_score = compute_score or default_compute_score
         self.reward_router_address = reward_router_address
         self.reward_model_tokenizer = reward_model_tokenizer
 
-        # Get number of workers from config (default: 16)
+        # Config locations: new layout lives under `reward.*` (filled by
+        # migrate_legacy_reward_impl from the legacy `reward_model.*` keys, which are
+        # deleted afterwards); fall back to the legacy location when present.
         rm_cfg = config.get("reward_model") or {}
-        num_reward_workers = rm_cfg.get("num_workers", 16)
+        reward_cfg = config.get("reward") or {}
+
+        # Get number of workers from config (default: 16)
+        num_reward_workers = rm_cfg.get("num_workers", None)
+        if num_reward_workers is None:
+            num_reward_workers = reward_cfg.get("num_workers", 16)
 
         print(f"[PrimeRewardManager] Config reward_model: {rm_cfg}")
         print(f"[PrimeRewardManager] num_workers from config: {num_reward_workers}")
+
+        # Overlong buffer (DAPO soft length penalty) config, mirroring
+        # verl.experimental.reward_loop.reward_manager.dapo.
+        reward_kwargs = reward_cfg.get("reward_kwargs", None)
+        if reward_kwargs is None:
+            reward_kwargs = rm_cfg.get("reward_kwargs", {})
+        self.overlong_buffer_cfg = reward_kwargs.get("overlong_buffer_cfg", None)
+        self.max_resp_len = reward_kwargs.get("max_resp_len", None)
+
+        if self.overlong_buffer_cfg is not None and self.overlong_buffer_cfg.enable:
+            assert self.max_resp_len is not None, (
+                f"max_resp_len must be provided if {self.overlong_buffer_cfg=}, but got None"
+            )
+            assert self.max_resp_len >= self.overlong_buffer_cfg.len, (
+                "max_resp_len must be larger than overlong_buffer.len"
+            )
+            assert self.overlong_buffer_cfg.len > 0, (
+                "overlong_buffer.len must be positive when overlong penalty is enabled,"
+                f"but got {self.overlong_buffer_cfg.len}."
+                "To disable the overlong penalty, set overlong_buffer.enable = False"
+            )
 
         # Create Ray actor workers on the same node for efficiency
         # Each worker runs in a separate process, solving the math-verify hang issue
@@ -299,7 +341,23 @@ class PrimeRewardManager(RewardManagerBase):
             score = result
             reward_extra_info["acc"] = score
 
-        return {"reward_score": score, "reward_extra_info": reward_extra_info}
+        reward = score
+
+        # DAPO soft overlong penalty, mirroring
+        # verl.experimental.reward_loop.reward_manager.dapo.DAPORewardManager.run_single.
+        # With penalty_factor == 0.0 this is a no-op.
+        if self.overlong_buffer_cfg is not None and self.overlong_buffer_cfg.enable:
+            overlong_buffer_len = self.overlong_buffer_cfg.len
+            expected_len = self.max_resp_len - overlong_buffer_len
+            exceed_len = valid_response_length - expected_len
+            overlong_penalty_factor = self.overlong_buffer_cfg.penalty_factor
+            overlong_reward = min(-exceed_len / overlong_buffer_len * overlong_penalty_factor, 0)
+            reward += overlong_reward
+            if self.overlong_buffer_cfg.log:
+                reward_extra_info["overlong_reward"] = overlong_reward
+                reward_extra_info["overlong"] = overlong_reward < 0
+
+        return {"reward_score": reward, "reward_extra_info": reward_extra_info}
 
     def __call__(self, data: DataProto, return_dict: bool = False):
         """

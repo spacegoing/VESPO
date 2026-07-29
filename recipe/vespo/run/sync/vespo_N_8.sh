@@ -219,7 +219,6 @@ ray job submit --no-wait \
     custom_reward_function.name=$OBJECT \
     reward_model.reward_manager=prime_loop \
     reward_model.num_workers=16 \
-    reward_model.launch_reward_fn_async=True \
     trainer.critic_warmup=0 \
     trainer.logger=['console','wandb'] \
     trainer.project_name=$PROJECT_NAME \

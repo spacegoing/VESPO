@@ -1,0 +1,18 @@
+# VESPO custom image: official verl env image + migrated VESPO/verl source baked in.
+#
+# Base image registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2 ships the pinned
+# env only (torch 2.11.0+cu130, vllm 0.24.0, megatron-core 0.18.0, mbridge 0.15.1,
+# transformer_engine 2.16.1, ray 2.56.1, flash_attn 2.8.3) — verl itself is NOT
+# installed. We bake the migrated repo (branch migrate/verl-latest) as the verl
+# installation. Build context must be the repo root (see .dockerignore: .git excluded).
+#
+#   docker build -f docker/Dockerfile.vespo -t registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0728 .
+#   docker push registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0728
+FROM registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2
+
+# --no-deps: keep the image's pinned package set untouched; the repo provides
+# verl + recipe packages only.
+COPY . /opt/VESPO
+RUN pip install --no-deps -e /opt/VESPO
+
+WORKDIR /opt/VESPO

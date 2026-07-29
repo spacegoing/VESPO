@@ -15,26 +15,48 @@
 VESPO Megatron Actor
 
 This module is kept for backwards compatibility but the actual implementation
-is in megatron_workers.py via monkey-patching.
+is in megatron_workers.py via the ISReshapeTrainingWorker hook.
 
-Note: The update_policy method is monkey-patched in ISReshapeMegatronActorRolloutRefWorker.init_model()
-with _is_reshape_update_policy from megatron_workers.py. NoMu support is implemented there.
+Note: Per-update metrics collection is done by
+ISReshapeTrainingWorker.train_batch/train_mini_batch in megatron_workers.py.
+
+Upstream verl DELETED the legacy worker stack (verl/workers/actor/megatron_actor.py
+with MegatronPPOActor), so this module only provides an import-safe stub:
+importing it never fails, but instantiating ISReshapeMegatronPPOActor raises a
+clear NotImplementedError pointing at the new worker class.
 """
-
-from verl.workers.actor.megatron_actor import MegatronPPOActor
 
 # Import to register VESPO and related policy loss functions
 import recipe.vespo.code.core_algos  # noqa: F401
 
 __all__ = ["ISReshapeMegatronPPOActor"]
 
+try:
+    # Legacy stack, removed in latest upstream verl.
+    from verl.workers.actor.megatron_actor import MegatronPPOActor as _MegatronPPOActor
+except ImportError:
+    _MegatronPPOActor = None
 
-class ISReshapeMegatronPPOActor(MegatronPPOActor):
-    """
-    Extended MegatronPPOActor for VESPO experiments.
 
-    Note: The actual update_policy implementation with per-update metrics tracking
-    and NoMu support is monkey-patched from megatron_workers.py.
-    See _is_reshape_update_policy in megatron_workers.py for the actual implementation.
-    """
-    pass
+if _MegatronPPOActor is not None:
+
+    class ISReshapeMegatronPPOActor(_MegatronPPOActor):
+        """
+        Extended MegatronPPOActor for VESPO experiments.
+
+        Note: The actual per-update metrics implementation lives in
+        megatron_workers.py (ISReshapeTrainingWorker) on the new engine stack.
+        """
+
+        pass
+
+else:
+
+    class ISReshapeMegatronPPOActor:  # noqa: D101
+        def __init__(self, *args, **kwargs):
+            raise NotImplementedError(
+                "ISReshapeMegatronPPOActor is unavailable: the legacy worker stack "
+                "(verl.workers.actor.megatron_actor.MegatronPPOActor) was removed upstream. "
+                "Use recipe.vespo.code.megatron_workers.ISReshapeMegatronActorRolloutRefWorker "
+                "(engine-worker stack) instead."
+            )

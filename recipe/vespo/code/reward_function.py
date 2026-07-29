@@ -23,20 +23,20 @@ Requirements:
     pip install math-verify
 
 Important Note:
-    This module imports reward_loop_prime to register the "prime" reward manager.
+    This module imports reward_loop_prime to register the "prime_loop" reward manager.
     The PrimeRewardManager uses Ray actors for true process isolation, which
     solves the math-verify hang issue (https://github.com/volcengine/verl/pull/4752).
 
 Usage in training scripts:
     custom_reward_function.path=recipe/vespo/code/reward_function.py \
     custom_reward_function.name=math \
-    reward_model.reward_manager=prime \
+    reward_model.reward_manager=prime_loop \
     reward_model.num_workers=8 \
 """
 
 # Import reward_loop_prime to register PrimeRewardManager
-# This ensures the "prime" reward manager is available in Ray worker processes
-# The import triggers the @register("prime") decorator
+# This ensures the "prime_loop" reward manager is available in Ray worker processes
+# The import triggers the @register("prime_loop") decorator
 from recipe.vespo.code import reward_loop_prime  # noqa: F401
 
 try:

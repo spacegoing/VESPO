@@ -21,6 +21,20 @@ Features:
 2. Custom policy_loss support: Handles vespo config from core_algos.py
 3. Compatible with vLLM async rollout mode
 
+Re-based on the new upstream layout (``verl/trainer/main_ppo_v0.py`` +
+engine-worker stack):
+- Worker wiring mirrors ``main_ppo_v0.BaseTaskRunner``: the hybrid
+  ActorRollout(Ref) role is served by a single engine worker class (VESPO's
+  ISReshape variant for the actor/rollout role), the ref policy is fused into
+  the same worker, and the critic uses the strategy-agnostic
+  ``verl.workers.engine_workers.TrainingWorker``.
+- Rewards are computed by the reward loop (``RewardLoopManager`` created in
+  ``RayPPOTrainer.init_workers``); there is no ``reward_fn``/``val_reward_fn``
+  trainer argument anymore. Legacy CLI keys (``custom_reward_function.*``,
+  ``reward_model.*``) are migrated to the new ``reward.*`` namespace via
+  ``migrate_legacy_reward_impl`` (the legacy trainer path does not do this
+  itself - only ``fully_async_main`` does).
+
 Usage:
     python3 -m recipe.vespo.code.main_ppo \\
         --config-path=../../../verl/trainer/config \\
@@ -37,9 +51,9 @@ import hydra
 import ray
 from omegaconf import OmegaConf
 
+from verl.experimental.reward_loop import migrate_legacy_reward_impl
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from verl.trainer.ppo.ray_trainer import ResourcePoolManager
-from verl.trainer.ppo.reward import load_reward_manager
 from verl.trainer.ppo.utils import Role, need_critic, need_reference_policy
 from verl.utils.config import validate_config
 from verl.workers.config.actor import PolicyLossConfig
@@ -48,7 +62,7 @@ from verl.workers.config.actor import PolicyLossConfig
 from recipe.vespo.code.trainer import ISReshapeTrainer
 
 # Import reward_loop_prime to register the "prime_loop" reward manager
-# This must be done before load_reward_manager is called
+# This must be done before the reward loop resolves reward manager classes
 import recipe.vespo.code.reward_loop_prime  # noqa: F401
 
 # Known fields in PolicyLossConfig dataclass - any other fields are custom loss configs
@@ -97,8 +111,14 @@ def main(config):
 
 def run_is_reshape_ppo(config) -> None:
     """Run PPO training with VESPO - uses same structure as official main_ppo."""
+    # Migrate legacy reward keys (custom_reward_function.*, reward_model.*) to the
+    # new reward.* namespace consumed by RewardLoopManager / RayPPOTrainer.
+    # NOTE: this deletes config.reward_model / config.custom_reward_function /
+    # config.sandbox_fusion, mirroring verl.experimental.fully_async_policy.fully_async_main.
+    config = migrate_legacy_reward_impl(config)
+
     if not ray.is_initialized():
-        default_runtime_env = get_ppo_ray_runtime_env()
+        default_runtime_env = get_ppo_ray_runtime_env(config)
         ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
         runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
 
@@ -130,7 +150,7 @@ def run_is_reshape_ppo(config) -> None:
 
 
 class TaskRunner:
-    """Task runner for VESPO training - simplified structure matching official."""
+    """Task runner for VESPO training - mirrors main_ppo_v0.BaseTaskRunner wiring."""
 
     def __init__(self):
         self.role_worker_mapping = {}
@@ -144,56 +164,51 @@ class TaskRunner:
         if config.actor_rollout_ref.actor.strategy in {"fsdp", "fsdp2"}:
             from recipe.vespo.code.fsdp_workers import ISReshapeRolloutRefWorker
             actor_rollout_cls = ISReshapeRolloutRefWorker
-            ray_worker_group_cls = RayWorkerGroup
 
         elif config.actor_rollout_ref.actor.strategy == "megatron":
             from recipe.vespo.code.megatron_workers import ISReshapeMegatronActorRolloutRefWorker
             actor_rollout_cls = ISReshapeMegatronActorRolloutRefWorker
-            ray_worker_group_cls = RayWorkerGroup
 
         else:
             raise NotImplementedError(f"Strategy {config.actor_rollout_ref.actor.strategy} not supported")
 
-        self.role_worker_mapping[Role.ActorRollout] = ray.remote(actor_rollout_cls)
-        self.mapping[Role.ActorRollout] = "global_pool"
-        return actor_rollout_cls, ray_worker_group_cls
+        lora_rank = config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
+        if lora_rank <= 0:
+            lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
+        ref_in_actor = lora_rank > 0 or config.actor_rollout_ref.model.get("lora_adapter_path") is not None
+        # Ref policy is fused into ActorRolloutRefWorker unless LoRA is used with a dedicated ref model.
+        if need_reference_policy(config) and not ref_in_actor:
+            role = Role.ActorRolloutRef
+        else:
+            role = Role.ActorRollout
+        self.role_worker_mapping[role] = ray.remote(actor_rollout_cls)
+        self.mapping[role] = "global_pool"
+        return actor_rollout_cls, RayWorkerGroup
 
     def add_critic_worker(self, config):
-        """Add critic worker to role mapping."""
+        """Add critic worker to role mapping using the unified model engine implementation."""
         if not need_critic(config):
             return
 
-        if config.critic.strategy in {"fsdp", "fsdp2"}:
-            from verl.workers.fsdp_workers import CriticWorker
-        elif config.critic.strategy == "megatron":
-            from verl.workers.megatron_workers import CriticWorker
-        else:
-            raise NotImplementedError
+        from verl.workers.engine_workers import TrainingWorker
 
-        self.role_worker_mapping[Role.Critic] = ray.remote(CriticWorker)
+        # The model-engine TrainingWorker handles all critic backends (fsdp/fsdp2/megatron/...)
+        # internally based on ``config.critic.strategy``.
+        self.role_worker_mapping[Role.Critic] = ray.remote(TrainingWorker)
         self.mapping[Role.Critic] = "global_pool"
 
-    def add_reward_model_worker(self, config):
-        """Add reward model worker if enabled."""
-        if config.reward_model.enable:
-            if config.reward_model.strategy in {"fsdp", "fsdp2"}:
-                from verl.workers.fsdp_workers import RewardModelWorker
-            elif config.reward_model.strategy == "megatron":
-                from verl.workers.megatron_workers import RewardModelWorker
-            else:
-                raise NotImplementedError
+    def add_reward_model_resource_pool(self, config):
+        """Add reward model resource pool if enabled.
 
-            self.role_worker_mapping[Role.RewardModel] = ray.remote(RewardModelWorker)
-            if config.reward_model.enable_resource_pool:
+        We do not use reward model workers, so we only register the reward model
+        in the resource pool mapping (reward model rollout is managed by the
+        RewardLoopManager inside the trainer).
+        """
+        if config.reward.reward_model.enable:
+            if config.reward.reward_model.enable_resource_pool:
                 self.mapping[Role.RewardModel] = "reward_pool"
             else:
                 self.mapping[Role.RewardModel] = "global_pool"
-
-    def add_ref_policy_worker(self, config, ref_policy_cls):
-        """Add reference policy worker if KL loss or KL reward is used."""
-        if config.algorithm.use_kl_in_reward or config.actor_rollout_ref.actor.use_kl_loss:
-            self.role_worker_mapping[Role.RefPolicy] = ray.remote(ref_policy_cls)
-            self.mapping[Role.RefPolicy] = "global_pool"
 
     def init_resource_pool_mgr(self, config):
         """Initialize resource pool manager."""
@@ -202,14 +217,17 @@ class TaskRunner:
             global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
         }
 
-        if config.reward_model.enable_resource_pool:
-            if config.reward_model.n_gpus_per_node <= 0:
-                raise ValueError("config.reward_model.n_gpus_per_node must be greater than 0")
-            if config.reward_model.nnodes <= 0:
-                raise ValueError("config.reward_model.nnodes must be greater than 0")
+        if config.reward.reward_model.enable_resource_pool:
+            if config.reward.reward_model.n_gpus_per_node <= 0:
+                raise ValueError("config.reward.reward_model.n_gpus_per_node must be greater than 0")
+            if config.reward.reward_model.nnodes <= 0:
+                raise ValueError("config.reward.reward_model.nnodes must be greater than 0")
 
-            reward_pool = [config.reward_model.n_gpus_per_node] * config.reward_model.nnodes
+            reward_pool = [config.reward.reward_model.n_gpus_per_node] * config.reward.reward_model.nnodes
             resource_pool_spec["reward_pool"] = reward_pool
+        else:
+            config.reward.reward_model.nnodes = config.trainer.nnodes
+            config.reward.reward_model.n_gpus_per_node = config.trainer.n_gpus_per_node
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
         return resource_pool_manager
@@ -228,12 +246,11 @@ class TaskRunner:
 
         actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
         self.add_critic_worker(config)
-        self.add_reward_model_worker(config)
-        self.add_ref_policy_worker(config, actor_rollout_cls)
+        self.add_reward_model_resource_pool(config)
 
         validate_config(
             config=config,
-            use_reference_policy=need_reference_policy(self.role_worker_mapping),
+            use_reference_policy=need_reference_policy(config),
             use_critic=need_critic(config),
         )
 
@@ -250,44 +267,29 @@ class TaskRunner:
         tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
 
-        reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
-        )
-        val_reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
-        )
-
         resource_pool_manager = self.init_resource_pool_mgr(config)
 
-        from verl.utils.dataset.rl_dataset import collate_fn, get_dataset_class
+        from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
+        from verl.utils.dataset.rl_dataset import collate_fn
 
-        dataset_cls = get_dataset_class(config.data)
-        train_dataset = dataset_cls(
-            data_files=config.data.train_files,
-            tokenizer=tokenizer,
-            processor=processor,
-            config=config.data,
+        # Create training and validation datasets.
+        train_dataset = create_rl_dataset(
+            config.data.train_files,
+            config.data,
+            tokenizer,
+            processor,
+            is_train=True,
+            max_samples=config.data.get("train_max_samples", -1),
         )
-        val_dataset = dataset_cls(
-            data_files=config.data.val_files,
-            tokenizer=tokenizer,
-            processor=processor,
-            config=config.data,
+        val_dataset = create_rl_dataset(
+            config.data.val_files,
+            config.data,
+            tokenizer,
+            processor,
+            is_train=False,
+            max_samples=config.data.get("val_max_samples", -1),
         )
-
-        # Create sampler
-        import torch
-        from torchdata.stateful_dataloader.sampler import RandomSampler
-        from torch.utils.data import SequentialSampler
-
-        if config.data.shuffle:
-            train_dataloader_generator = torch.Generator()
-            seed = config.data.get("seed")
-            if seed is not None:
-                train_dataloader_generator.manual_seed(seed)
-            train_sampler = RandomSampler(data_source=train_dataset, generator=train_dataloader_generator)
-        else:
-            train_sampler = SequentialSampler(data_source=train_dataset)
+        train_sampler = create_rl_sampler(config.data, train_dataset)
 
         # Use ISReshapeTrainer for per-update metrics logging
         trainer = ISReshapeTrainer(
@@ -297,8 +299,6 @@ class TaskRunner:
             role_worker_mapping=self.role_worker_mapping,
             resource_pool_manager=resource_pool_manager,
             ray_worker_group_cls=ray_worker_group_cls,
-            reward_fn=reward_fn,
-            val_reward_fn=val_reward_fn,
             train_dataset=train_dataset,
             val_dataset=val_dataset,
             collate_fn=collate_fn,

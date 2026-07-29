@@ -197,26 +197,36 @@ class RLHFDataset(Dataset):
     def maybe_filter_out_long_prompts(self, dataframe: datasets.Dataset = None):
         # filter out too long prompts
         if self.filter_overlong_prompts:
+            # Extract all needed attributes as local variables to avoid serializing `self`
+            # This is critical for multi-process filter (num_proc > 1) to work correctly.
+            # NOTE: the text-only branch (math RL, processor is None) is fully self-free.
+            # The multimodal branch still references the instance method `self._build_messages`
+            # (upstream limitation) and therefore captures self when a processor is used.
             tokenizer = self.tokenizer
             processor = self.processor
             prompt_key = self.prompt_key
+            max_prompt_length = self.max_prompt_length
+            image_patch_size = self.image_patch_size
+            apply_chat_template_kwargs = dict(self.apply_chat_template_kwargs)
+            tool_schemas = self.tool_schemas
+            mm_processor_kwargs = self.mm_processor_kwargs
+            config = self.config
+            process_multi_modal_info = RLHFDataset._process_multi_modal_info
 
             if processor is not None:
 
                 def doc2len(doc) -> int:
                     try:
-                        messages = self._build_messages(doc, key=self.prompt_key)
+                        messages = self._build_messages(doc, key=prompt_key)
                         # pass tool schemas if available so the processor can format prompts
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
+                        apply_kwargs = dict(**apply_chat_template_kwargs)
+                        if tool_schemas is not None:
+                            apply_kwargs["tools"] = tool_schemas
 
-                        raw_prompt = self.processor.apply_chat_template(
+                        raw_prompt = processor.apply_chat_template(
                             messages, add_generation_prompt=True, tokenize=False, **apply_kwargs
                         )
-                        images, videos, audios = self._process_multi_modal_info(
-                            messages, self.image_patch_size, self.config
-                        )
+                        images, videos, audios = process_multi_modal_info(messages, image_patch_size, config)
                         if images is None and videos is None and audios is None:
                             # only text prompt
                             return len(
@@ -235,21 +245,21 @@ class RLHFDataset(Dataset):
                                     images=images,
                                     videos=videos,
                                     audio=audios,
-                                    mm_processor_kwargs=self.mm_processor_kwargs,
+                                    mm_processor_kwargs=mm_processor_kwargs,
                                 )["input_ids"][0]
                             )
                     except Exception:
                         print("Error processing one of the samples, skipping...")
                         traceback.print_exc()
-                        return self.max_prompt_length + 1
+                        return max_prompt_length + 1
 
             else:
 
                 def doc2len(doc) -> int:
                     try:
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
+                        apply_kwargs = dict(**apply_chat_template_kwargs)
+                        if tool_schemas is not None:
+                            apply_kwargs["tools"] = tool_schemas
 
                         # Keep explicit tokenization to avoid transformers version default changes.
                         apply_kwargs.pop("tokenize", None)
@@ -263,12 +273,12 @@ class RLHFDataset(Dataset):
                     except Exception:
                         print("Error processing one of the samples, skipping...")
                         traceback.print_exc()
-                        return self.max_prompt_length + 1
+                        return max_prompt_length + 1
 
             dataframe = dataframe.filter(
-                lambda doc: doc2len(doc) <= self.max_prompt_length,
+                lambda doc: doc2len(doc) <= max_prompt_length,
                 num_proc=self.num_workers,
-                desc=f"Filtering prompts longer than {self.max_prompt_length} tokens",
+                desc=f"Filtering prompts longer than {max_prompt_length} tokens",
             )
 
             print(f"filter dataset len: {len(dataframe)}")
