@@ -11,8 +11,9 @@
 FROM registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2
 
 # --no-deps: keep the image's pinned package set untouched; the repo provides
-# verl + recipe packages only.
+# verl + recipe packages only. --no-build-isolation: use the image's setuptools
+# instead of fetching build deps from PyPI.
 COPY . /opt/VESPO
-RUN pip install --no-deps -e /opt/VESPO
+RUN pip install --no-deps --no-build-isolation -e /opt/VESPO
 
 WORKDIR /opt/VESPO
