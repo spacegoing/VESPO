@@ -84,6 +84,9 @@ _H_STATE: Optional[_DtildeState] = None
 # channel, and deliberately not an attribute on verl's config: BaseConfig freezes a
 # field once it exists, so a per-micro-batch attribute write raises on the 2nd call.
 _WORKER_BANDS: Optional[dict] = None
+# Warn-once latch for the per-iteration dump. The dump is OBSERVATION: a failure
+# in it must never propagate into training, and must never spam the log either.
+_DUMP_WARNED: bool = False
 _LAST_BANDS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 _LAST_DIAG: dict[str, float] = {}
 
@@ -135,7 +138,7 @@ def compute_wspo_advantage(
     Returns (advantages, returns) broadcast to [B, L]; the band is stashed for the
     trainer to stamp (the estimator contract allows only two return values).
     """
-    global _H_STATE, _LAST_BANDS, _LAST_DIAG
+    global _H_STATE, _LAST_BANDS, _LAST_DIAG, _DUMP_WARNED
 
     # ---- knobs (env, so the run script is the single source of truth) -----
     delta_pos = float(os.environ["WSPO_DELTA_POS"])
@@ -232,7 +235,58 @@ def compute_wspo_advantage(
     if (sd := os.environ.get("WSPO_STATE_OUT", "")):
         import json
         os.makedirs(os.path.dirname(sd), exist_ok=True)
-        json.dump(_H_STATE.as_dict(), open(sd, "w"))
+        # `with` so the write is flushed and closed on every iteration: this file is
+        # read off PFS as evidence, and an unclosed handle makes it unreliable.
+        with open(sd, "w") as _fh:
+            json.dump(_H_STATE.as_dict(), _fh)
+
+    # ---- per-iteration dump (observation only; never fatal) ---------------
+    if os.environ.get("BSPO_STATS_ENABLE", "0") == "1" and (
+        dd := os.environ.get("BSPO_STATS_DUMP_DIR", "")
+    ):
+        try:
+            import numpy as _np
+            os.makedirs(dd, exist_ok=True)
+            _a = int(_H_STATE.acount.get(0, 0))
+            _f = os.path.join(dd, f"iter_{_a:06d}.npz")
+            _np.savez_compressed(
+                _f,
+                # --- axis label: acount is the TRAINING-ITERATION index, which is the
+                #     axis the d~ ramp advances on. NOT the console step:N mini-batch axis.
+                acount=_np.int64(_a),
+                # --- per group [G]
+                p_g=p_g.detach().cpu().numpy(),
+                q_g=q_g.detach().cpu().numpy(),
+                dtil_g=dtil_g.detach().cpu().numpy(),
+                Rbar_g=Rbar_g.detach().cpu().numpy(),
+                n_g=n_g.detach().cpu().numpy(),
+                # --- per trajectory [B]
+                uid=uid.detach().cpu().numpy(),
+                dom=dom.detach().cpu().numpy(),
+                R=R.detach().cpu().numpy(),
+                adv_tau=adv_tau.detach().cpu().numpy(),
+                c_tau=c_tau.detach().cpu().numpy(),
+                eps_pos=eps_pos.detach().cpu().numpy(),
+                eps_neg=eps_neg.detach().cpu().numpy(),
+                seq_len=response_mask.sum(dim=-1).detach().cpu().numpy(),
+                # --- per domain [D]
+                dhat_dom=dhat_dom.detach().cpu().numpy(),
+                dtil_dom=dt_vec.detach().cpu().numpy(),
+                R_maxres=R_maxres.detach().cpu().numpy(),
+                # --- the run's fixed frame, so a shard is self-describing
+                delta_pos=_np.float64(delta_pos),
+                delta_neg=_np.float64(delta_neg),
+                gamma_star=_np.float64(gamma_star),
+                qfloor=_np.int64(1 if qfloor else 0),
+            )
+        except Exception as _e:  # observation must never break training
+            if not _DUMP_WARNED:
+                _DUMP_WARNED = True
+                print(
+                    f"[WSPO] dump DISABLED after error (training continues): "
+                    f"{type(_e).__name__}: {_e}",
+                    flush=True,
+                )
 
     advantages = adv_tau.unsqueeze(-1) * response_mask
     return advantages, advantages
