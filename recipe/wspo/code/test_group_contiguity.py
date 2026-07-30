@@ -70,5 +70,43 @@ try:
 except AssertionError:
     chk("ragged group sizes rejected", True)
 
+print("6. ‼ UNIFORM TRUNCATION -- contiguity alone CANNOT see it")
+# Every group contributes 4 of its true 8 rollouts: n_g uniform, blocks contiguous.
+os.environ.pop("WSPO_ROLLOUT_N", None)
+try:
+    run(INTACT)                      # n_g = 4 everywhere, contiguous -> looks fine
+    chk("without WSPO_ROLLOUT_N the fragment is ACCEPTED (this is the hole)", True)
+except AssertionError as e:
+    chk("without WSPO_ROLLOUT_N the fragment is ACCEPTED (this is the hole)", False, got=str(e)[:70])
+
+os.environ["WSPO_ROLLOUT_N"] = "8"   # true group size is 8, batch only shows 4 each
+try:
+    run(INTACT)
+    chk("WITH WSPO_ROLLOUT_N=8 the truncation is CAUGHT", False, got="no assert")
+except AssertionError as e:
+    chk("WITH WSPO_ROLLOUT_N=8 the truncation is CAUGHT", "!= rollout.n" in str(e))
+    chk("message says p_g would be a FRAGMENT estimator", "FRAGMENT" in str(e))
+
+os.environ["WSPO_ROLLOUT_N"] = "4"   # matches what is present
+try:
+    run(INTACT); chk("correct expected size accepted", True)
+except AssertionError as e:
+    chk("correct expected size accepted", False, got=str(e)[:70])
+
+print("7. the verification RESULT is emitted (a pass must leave evidence)")
+d = W.last_diagnostics()
+for k, want in [("wspo/groups_verified", 1.0), ("wspo/groups_contiguous", 1.0),
+                ("wspo/n_g_expected", 4.0), ("wspo/n_g", 4.0), ("wspo/batch_B", 8.0),
+                ("wspo/n_groups", 2.0)]:
+    chk(f"{k} emitted = {want}", d.get(k) == want, got=d.get(k), want=want)
+
+print("8. under the override, the result reports UNVERIFIED rather than lying")
+os.environ["WSPO_ALLOW_FRAGMENTED_GROUPS"] = "1"; os.environ["WSPO_ROLLOUT_N"] = "8"
+run(INTACT)
+d2 = W.last_diagnostics()
+chk("groups_verified = 0 when the override bypasses the check", d2.get("wspo/groups_verified") == 0.0,
+    got=d2.get("wspo/groups_verified"), want=0.0)
+os.environ["WSPO_ALLOW_FRAGMENTED_GROUPS"] = "0"; os.environ.pop("WSPO_ROLLOUT_N", None)
+
 print("\n" + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILED: {FAIL}"))
 sys.exit(1 if FAIL else 0)

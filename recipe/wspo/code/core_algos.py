@@ -177,21 +177,40 @@ def compute_wspo_advantage(
     # edges. Any reorder before the advantage (trainer.balance_batch=True is the one
     # that does this) scatters a prompt's rollouts across mini-batches. That is the
     # fragmentation WSPO must never see, and nothing downstream reports it.
+    # Computed unconditionally so the RESULT can be reported even when overridden.
+    n_grp = int(n_g.min())
+    _n_exp = int(os.environ.get("WSPO_ROLLOUT_N", "0") or 0)
+    _blocks_ok = (B % n_grp == 0)
+    if _blocks_ok:
+        _bl = uid.view(-1, n_grp)
+        _contig = bool(torch.all(_bl == _bl[:, :1])) and \
+                  int(torch.unique(_bl[:, 0]).numel()) == int(_bl.shape[0])
+    else:
+        _contig = False
+    # ‼ THE HOLE THIS CLOSES: a UNIFORM truncation (every group contributing the same
+    # k < N_g rollouts) leaves n_g uniform AND the blocks contiguous, so the two checks
+    # below both pass while every p_g is a fragment estimator. Only an out-of-band
+    # expected size can catch it. WSPO_ROLLOUT_N is exported by the launcher from the
+    # same variable that sets actor_rollout_ref.rollout.n, so they cannot drift.
+    _size_ok = (_n_exp == 0) or (n_grp == _n_exp)
+    _verified = bool(_blocks_ok and _contig and _size_ok)
+
     if os.environ.get("WSPO_ALLOW_FRAGMENTED_GROUPS", "0") != "1":
-        n_grp = int(n_g.min())
+        assert _size_ok, (
+            f"[WSPO] group size {n_grp} != rollout.n {_n_exp}. Every p_g would be computed "
+            "on a FRAGMENT of its group, which is a different estimator. This is the "
+            "uniform-truncation case that contiguity alone cannot see."
+        )
         assert B % n_grp == 0, (
             f"[WSPO] batch {B} is not a multiple of the group size {n_grp}; "
             "mini-batch boundaries cannot land on group edges."
         )
-        _blocks = uid.view(-1, n_grp)
-        _same = bool(torch.all(_blocks == _blocks[:, :1]))
-        _distinct = int(torch.unique(_blocks[:, 0]).numel()) == int(_blocks.shape[0])
-        assert _same and _distinct, (
+        assert _contig, (
             "[WSPO] GROUPS ARE NOT CONTIGUOUS ALIGNED BLOCKS. A prompt's rollouts would "
             "be split across mini-batches. Most likely cause: trainer.balance_batch=True "
             "(it calls DataProto.reorder before compute_advantage) -- WSPO requires "
             "balance_batch=False. Any other pre-advantage reorder does the same. "
-            f"(contiguous={_same}, one-block-per-group={_distinct}, n={n_grp}, G={G}, B={B}). "
+            f"(contiguous={_contig}, n={n_grp}, expected={_n_exp}, G={G}, B={B}). "
             "Override only for a deliberate experiment: WSPO_ALLOW_FRAGMENTED_GROUPS=1."
         )
 
@@ -258,6 +277,11 @@ def compute_wspo_advantage(
         "wspo/eps_tau_neg_mean": float(eps_neg.mean()),
         "wspo/p_g_mean": float(p_g.mean()),
         "wspo/d_tilde_g_mean": float(dtil_g.mean()),
+        # Integrity verification RESULT at the point p_g / d_hat(g) are computed.
+        # An assert that does not fire leaves no trace; these do.
+        "wspo/groups_verified": float(_verified),
+        "wspo/groups_contiguous": float(_contig),
+        "wspo/n_g_expected": float(_n_exp),
         "wspo/batch_B": float(B),
         "wspo/n_groups": float(G),
         "wspo/n_g": float(int(n_g.min())),

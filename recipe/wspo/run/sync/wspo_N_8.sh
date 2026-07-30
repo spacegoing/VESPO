@@ -99,6 +99,9 @@ WSPO_VALFREQ_DIR=${WSPO_VALFREQ_DIR:-/mnt/public_02/lichang93/jd_b200/vespo_dev/
 
 # Samples per val problem. 32 = the paper protocol (avg@32 on AIME); verl exposes a
 # single val_kwargs.n across all val sets, so 32 covers the whole trio.
+# Group size N_g. Exported so the advantage estimator can verify that every group it
+# sees is COMPLETE -- a uniform truncation looks contiguous and would pass otherwise.
+WSPO_ROLLOUT_N=${WSPO_ROLLOUT_N:-8}
 VAL_N=${VAL_N:-32}
 ALGO_NAME=$([ "${WSPO_QFLOOR}" = "1" ] && echo "nWSPO-H-W2D" || echo "nWSPO-H")
 
@@ -151,7 +154,7 @@ set_env_var() {
 # WSPO knobs must reach the DRIVER (the band is computed driver-side in the
 # advantage estimator), so they travel in the ray runtime env.
 for _k in WSPO_DELTA_POS WSPO_DELTA_NEG WSPO_GAMMA WSPO_QFLOOR WSPO_ARM WSPO_SEED \
-          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR VAL_N; do
+          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR VAL_N WSPO_ROLLOUT_N; do
     set_env_var "${TEMP_RUNTIME_ENV}" "${_k}" "${!_k}"
 done
 mkdir -p "$(dirname "${WSPO_STATE_OUT}")"
@@ -232,7 +235,7 @@ ray job submit --no-wait \
     actor_rollout_ref.rollout.mode=async \
     actor_rollout_ref.actor.megatron.use_mbridge=True \
     actor_rollout_ref.rollout.gpu_memory_utilization=$gpu_memory_utilization \
-    actor_rollout_ref.rollout.n=8 \
+    actor_rollout_ref.rollout.n=${WSPO_ROLLOUT_N} \
     actor_rollout_ref.rollout.enable_chunked_prefill=True \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
     actor_rollout_ref.rollout.val_kwargs.n=${VAL_N} \
