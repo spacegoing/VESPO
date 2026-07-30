@@ -105,9 +105,20 @@ def compute(data_sources, sample_indices, scores, step, out_dir=None, arm=None):
                 ) / P
                 k *= 2
 
-            # the "bin fully aware" view: how many problems sit at each success count
-            for c in range(n_rep + 1):
-                metrics[f"val-freq/{ds}/frac_c{c}"] = counts.count(c) / P
+            # The "bin fully aware" view. SIX FIXED fractional bins, not one key per
+            # success count: at n=32 the per-count form emits 33 keys per dataset (99
+            # across the trio) every val event, all of them exactly recoverable from the
+            # per-problem array in the JSON shard. Fixed bins keep the metric store
+            # scale-invariant and stay comparable across different n.
+            _edges = [(0.0, 0.0), (0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.0), (1.0, 1.0)]
+            _names = ["p0", "p0_25", "p25_50", "p50_75", "p75_100", "p100"]
+            fr = [c / n_rep for c in counts]
+            for (lo, hi), nm in zip(_edges, _names):
+                if lo == hi:
+                    k = sum(1 for x in fr if x == lo)
+                else:
+                    k = sum(1 for x in fr if lo < x <= hi)
+                metrics[f"val-freq/{ds}/frac_{nm}"] = k / P
             metrics[f"val-freq/{ds}/n_never_solved"] = float(counts.count(0))
             metrics[f"val-freq/{ds}/n_always_solved"] = float(counts.count(n_rep))
 
