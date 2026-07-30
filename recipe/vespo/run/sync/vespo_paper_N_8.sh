@@ -54,17 +54,32 @@ export NCCL_ASYNC_ERROR_HANDLING=1
 #    Without it the run follows total_epochs=1 over the 100x-repeated dapo_math = 874 batches
 #    = 6992 gradient steps, i.e. 4.7x the paper's schedule.
 #
-# 4. test_freq  4 -> ${TEST_FREQ:-100}    <-- NOT a paper setting. Read this one.
+# 4. test_freq  4 -> ${TEST_FREQ:-11}     <-- NOT a paper setting. Read this one.
 #    The paper gives no inline eval cadence; "Best checkpoint per method is selected by average
-#    accuracy" (main.tex:411) implies periodic checkpoint evaluation. But combined with (1)+(2),
-#    keeping test_freq=4 would run 600 prompts x 32 samples = 19,200 generations every 4 rollout
-#    batches -- 47 validations over the run, each ~48x the cost of the old 100x4=400-generation
-#    validation. Validation would dominate wall-clock several times over. 100 makes it coincide
-#    with save_freq. Set TEST_FREQ=4 to restore the dense curve if you want it and can pay.
+#    accuracy" (main.tex:411) implies periodic evaluation, and the density of its AIME panels
+#    (~15-20 points over 1500 gradient steps) implies roughly every 10 rollout batches.
+#    11 gives 17 validation points over the 188-batch run.
 #
-# 5. save_freq = 100 and max_ckpt_to_keep = 3  (already in the base script; kept)
-#    At 398 GiB per checkpoint, the original save_freq=1 wrote 34 TiB in 3.5 h on a shared PFS
-#    that is already 88% full.
+#    COST, computed properly (an earlier revision of this file used 100 on a WRONG estimate that
+#    validation would "dominate wall-clock several times over" -- do not repeat that reasoning):
+#      one validation     = n_val_prompts x val_kwargs.n  = 600 x 32 = 19,200 generations
+#      one training batch = train_batch_size x rollout.n  = 2048 x 8 = 16,384 generations
+#      => one validation ~ 1.17 batches of GENERATION ~ 0.6 batches of wall-clock (gen ~52% of step)
+#    So 17 validations ~ 10 batch-equivalents ~ +5% wall-clock. The bad earlier estimate came from
+#    scaling the previous 400-generation validation by 48x; 400 requests over 32 vLLM replicas is
+#    ~12 per replica, i.e. LATENCY-bound, so its per-request cost is not representative -- 19,200
+#    requests saturate the replicas and are THROUGHPUT-bound.
+#
+# 5. save_freq  100 -> 11,  max_ckpt_to_keep = 3
+#    Saving alongside every validation so a resume never loses more than 11 batches (this run has
+#    been restarted several times) and so the accuracy-selected step has a nearby checkpoint.
+#    17 saves x ~170 s ~ +2.5% wall-clock. Disk stays bounded at 3 x 398 GiB ~ 1.2 TiB by
+#    max_ckpt_to_keep -- the original save_freq=1 with unlimited retention wrote 34 TiB in 3.5 h
+#    on a shared PFS already 88% full.
+#    NOTE: retention 3 keeps only the last three checkpoints. Reporting the paper's
+#    best-checkpoint number needs only the validation METRICS (all 17 land in wandb), so this is
+#    sufficient for reproduction; raise max_ckpt_to_keep only if you need the best checkpoint's
+#    actual weights (17 x 398 GiB ~ 6.6 TiB).
 #
 # DELIBERATELY NOT CHANGED
 #   * NNODES stays 8 (64 GPUs). The paper used "32 H20 GPUs" (main.tex:411), but that is
@@ -282,9 +297,9 @@ ray job submit --no-wait \
     trainer.n_gpus_per_node=8 \
     trainer.val_before_train=False \
     trainer.default_local_dir=/mnt/public_02/lichang93/jd_b200/vespo_dev/checkpoints/$PROJECT_NAME/$EXP_NAME \
-    trainer.save_freq=100 \
+    trainer.save_freq=${SAVE_FREQ:-11} \
     +trainer.max_ckpt_to_keep=3 \
-    trainer.test_freq=${TEST_FREQ:-100} \
+    trainer.test_freq=${TEST_FREQ:-11} \
     trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-188} \
     trainer.total_epochs=1 \
     trainer.balance_batch=False 2>&1
