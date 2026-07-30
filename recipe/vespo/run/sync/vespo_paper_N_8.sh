@@ -140,6 +140,11 @@ infer_ppo_max_token_len=16384
 # R3 example is based on vllm related pr https://github.com/vllm-project/vllm/pull/5322
 ROUTING_REPLAY_MODE="disabled"
 
+# Validation sample count. Also embedded in EXP_NAME below: two runs that differ only in
+# val_kwargs.n MUST get different experiment names, or they share trainer.default_local_dir and
+# resume_mode=auto makes the second resume from the first's checkpoint.
+VAL_N=${VAL_N:-32}
+
 # VESPO parameters
 K_POS=${K_POS:-2.0}
 LAMBDA_POS=${LAMBDA_POS:-3.0}
@@ -147,7 +152,7 @@ K_NEG=${K_NEG:-3.0}
 LAMBDA_NEG=${LAMBDA_NEG:-2.0}
 
 PROJECT_NAME="vespo_experiments"
-EXP_NAME="${ALGO}_${ROUTING_REPLAY_MODE}_${OBJECT}_${DATASET}_${MODEL}_${K_POS}_${LAMBDA_POS}_${K_NEG}_${LAMBDA_NEG}_N_${N}_paper"
+EXP_NAME="${ALGO}_${ROUTING_REPLAY_MODE}_${OBJECT}_${DATASET}_${MODEL}_${K_POS}_${LAMBDA_POS}_${K_NEG}_${LAMBDA_NEG}_N_${N}_paper_valn${VAL_N}"
 
 
 # ============ Ray Configuration ============
@@ -272,7 +277,7 @@ ray job submit --no-wait \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.enable_chunked_prefill=True \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
-    actor_rollout_ref.rollout.val_kwargs.n=${VAL_N:-32} \
+    actor_rollout_ref.rollout.val_kwargs.n=${VAL_N} \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
