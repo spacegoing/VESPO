@@ -97,10 +97,13 @@ BSPO_STATS_DUMP_DIR=${BSPO_STATS_DUMP_DIR:-/mnt/public_02/lichang93/jd_b200/vesp
 # Always on -- it rides the val-core generations already paid for, so it costs no GPU time.
 WSPO_VALFREQ_DIR=${WSPO_VALFREQ_DIR:-/mnt/public_02/lichang93/jd_b200/vespo_dev/wspo_valfreq/${WSPO_ARM}}
 
+# Samples per val problem. 32 = the paper protocol (avg@32 on AIME); verl exposes a
+# single val_kwargs.n across all val sets, so 32 covers the whole trio.
+VAL_N=${VAL_N:-32}
 ALGO_NAME=$([ "${WSPO_QFLOOR}" = "1" ] && echo "nWSPO-H-W2D" || echo "nWSPO-H")
 
 PROJECT_NAME="vespo_experiments"
-EXP_NAME="${WSPO_ARM}_${ALGO_NAME}_dpos${WSPO_DELTA_POS}_g${WSPO_GAMMA}_s${WSPO_SEED}_N_${N}"
+EXP_NAME="${WSPO_ARM}_${ALGO_NAME}_dpos${WSPO_DELTA_POS}_g${WSPO_GAMMA}_s${WSPO_SEED}_N_${N}_valn${VAL_N}"
 
 
 # ============ Ray Configuration ============
@@ -148,7 +151,7 @@ set_env_var() {
 # WSPO knobs must reach the DRIVER (the band is computed driver-side in the
 # advantage estimator), so they travel in the ray runtime env.
 for _k in WSPO_DELTA_POS WSPO_DELTA_NEG WSPO_GAMMA WSPO_QFLOOR WSPO_ARM WSPO_SEED \
-          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR; do
+          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR VAL_N; do
     set_env_var "${TEMP_RUNTIME_ENV}" "${_k}" "${!_k}"
 done
 mkdir -p "$(dirname "${WSPO_STATE_OUT}")"
@@ -232,7 +235,7 @@ ray job submit --no-wait \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.enable_chunked_prefill=True \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
-    actor_rollout_ref.rollout.val_kwargs.n=4 \
+    actor_rollout_ref.rollout.val_kwargs.n=${VAL_N} \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.7 \
     actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
