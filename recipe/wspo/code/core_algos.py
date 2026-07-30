@@ -349,6 +349,11 @@ def compute_wspo_advantage(
             _a = int(_H_STATE.acount.get(0, 0))
             _f = os.path.join(dd, f"iter_{_a:06d}.npz")
             _extra = take_traj_extra()
+            # pop, or savez gets two values for the same keyword
+            _gstep = int(_extra.pop("gstep", _TRAJ_META.get("global_steps", -1)))
+            _tb = int(os.environ.get("WSPO_TRAIN_BATCH_SIZE", "0") or 0)
+            _mb = int(os.environ.get("WSPO_MINI_BATCH", "0") or 0)
+            _upb = (_tb // _mb) if (_tb and _mb) else -1
             _np.savez_compressed(
                 _f,
                 **_extra,
@@ -357,8 +362,8 @@ def compute_wspo_advantage(
                 acount=_np.int64(_a),
                 # ‼ BOTH counters, because this codebase has three on different units.
                 # A shard must pin its own x-position without arithmetic.
-                global_steps=_np.int64(_TRAJ_META.get("global_steps", -1)),
-                updates_per_batch=_np.int64(_TRAJ_META.get("updates_per_batch", -1)),
+                global_steps=_np.int64(_gstep),
+                updates_per_batch=_np.int64(_upb),
                 # tree pin: a shard identifies the code that produced it, no lookup
                 git_sha=_np.str_(os.environ.get("WSPO_GIT_SHA", "")),
                 # ‼ stable problem identity. uid above is batch-local and per-step; these

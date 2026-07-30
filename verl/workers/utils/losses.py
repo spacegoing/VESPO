@@ -96,7 +96,13 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         recipe.wspo.code.core_algos.set_worker_bands(
             data["wspo_eps_pos"],
             data["wspo_eps_neg"],
-            diag=(data.meta_info or {}).get("wspo_diag", {}),
+            # ‼ `data` here is a TensorDict, not a DataProto -- the engine worker
+            # stack converts before the loss, and TensorDict has no meta_info.
+            # Never raise for an observability field: the diagnostics live in the
+            # dump shard regardless, and the loss must not die for them.
+            diag=(getattr(data, "meta_info", None) or {}).get("wspo_diag", {})
+            if isinstance(getattr(data, "meta_info", None), dict)
+            else {},
         )
 
     fields = ["response_mask", "old_log_probs", "advantages"]

@@ -414,6 +414,10 @@ class ISReshapeTrainer(RayPPOTrainer):
                                     from recipe.wspo.code import core_algos as _wspo_ca
                                     _em = response_masks.to(entropys.dtype)
                                     _wspo_ca.set_traj_extra(
+                                        # global_steps lives on gen_batch.meta_info,
+                                        # not batch.meta_info, so the driver-side read
+                                        # cannot see it; this hook has `self`.
+                                        gstep=int(self.global_steps),
                                         entropy_traj=(
                                             (entropys * _em).sum(-1) / _em.sum(-1).clamp(min=1)
                                         ).detach().float().cpu().numpy()
