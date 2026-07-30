@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Group-contiguity guard: does it fire on scattered groups, and stay quiet on intact ones?
+
+The point of this guard is that the pre-existing equal-size assert CANNOT see the
+failure: a permutation preserves n_g exactly. Check 3 below demonstrates that gap.
+"""
+import os, sys
+os.environ.setdefault("WSPO_DELTA_POS", "7.013716e-03")
+os.environ.setdefault("WSPO_DELTA_NEG", "6.491180e-03")
+os.environ.setdefault("WSPO_GAMMA", "0.80"); os.environ.setdefault("WSPO_QFLOOR", "1")
+os.environ["BSPO_STATS_ENABLE"] = "0"; os.environ.pop("WSPO_ALLOW_FRAGMENTED_GROUPS", None)
+import numpy as np, torch, recipe.wspo.code.core_algos as W
+
+FAIL = []
+def chk(n, c, got="", want=""):
+    print(f"  [{'PASS' if c else 'FAIL'}] {n}" + (f"   got={got} want={want}" if got != "" else ""))
+    if not c: FAIL.append(n)
+
+L = 5
+R = torch.tensor([1., 0., 0., 0.,  1., 1., 1., 0.])
+tlr = torch.zeros(8, L); tlr[:, -1] = R
+mask = torch.ones(8, L)
+
+INTACT    = np.array(["g0"]*4 + ["g1"]*4)          # contiguous blocks (repeat interleave=True)
+SCATTERED = np.array(["g0","g1"]*4)                # same SIZES, groups interleaved (a reorder)
+
+def run(idx):
+    W._H_STATE = None
+    out = W.compute_wspo_advantage(token_level_rewards=tlr, response_mask=mask, index=idx)
+    W.pop_last_bands()
+    return out
+
+print("1. intact (contiguous) groups pass")
+try:
+    run(INTACT); chk("intact order accepted", True)
+except AssertionError as e:
+    chk("intact order accepted", False, got=str(e)[:90])
+
+print("2. ‼ scattered groups REJECTED, and the message names the cause")
+try:
+    run(SCATTERED); chk("scattered order REJECTED", False, got="no assert raised")
+except AssertionError as e:
+    msg = str(e)
+    chk("scattered order REJECTED", "NOT CONTIGUOUS" in msg)
+    chk("message names balance_batch as the likely cause", "balance_batch" in msg)
+
+print("3. ‼ THE COVERAGE GAP: the pre-existing equal-size assert cannot see this")
+n_g = torch.bincount(torch.tensor([0,1]*4), minlength=2)
+chk("scattered batch has EQUAL group sizes (old assert would pass)",
+    int(n_g.min()) == int(n_g.max()) == 4, got=n_g.tolist(), want=[4, 4])
+
+print("4. override escape hatch works, and only when set")
+os.environ["WSPO_ALLOW_FRAGMENTED_GROUPS"] = "1"
+try:
+    run(SCATTERED); chk("override lets a deliberate experiment through", True)
+except AssertionError as e:
+    chk("override lets a deliberate experiment through", False, got=str(e)[:80])
+os.environ["WSPO_ALLOW_FRAGMENTED_GROUPS"] = "0"
+try:
+    run(SCATTERED); chk("guard re-arms when override cleared", False, got="no assert")
+except AssertionError:
+    chk("guard re-arms when override cleared", True)
+
+print("5. non-divisible batch rejected")
+try:
+    W._H_STATE = None
+    W.compute_wspo_advantage(token_level_rewards=tlr[:6], response_mask=mask[:6],
+                             index=np.array(["g0"]*4 + ["g1"]*2))
+    chk("ragged group sizes rejected", False, got="no assert")
+except AssertionError:
+    chk("ragged group sizes rejected", True)
+
+print("\n" + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILED: {FAIL}"))
+sys.exit(1 if FAIL else 0)

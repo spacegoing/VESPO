@@ -164,6 +164,33 @@ def compute_wspo_advantage(
         "The band needs every rollout of a group in the same reduction unit."
     )
 
+    # ‼‼ GROUP CONTIGUITY -- equal sizes are NOT enough.
+    # A permutation preserves n_g exactly while destroying contiguity, so the assert
+    # above cannot see it. Contiguity is what makes the mini-batch split carry whole
+    # groups: the rollout does batch.repeat(n, interleave=True), so a group occupies a
+    # contiguous block of n starting at a multiple of n, and the mini-batch is
+    # ppo_mini_batch_size PROMPTS x rollout.n -- boundaries therefore land on group
+    # edges. Any reorder before the advantage (trainer.balance_batch=True is the one
+    # that does this) scatters a prompt's rollouts across mini-batches. That is the
+    # fragmentation WSPO must never see, and nothing downstream reports it.
+    if os.environ.get("WSPO_ALLOW_FRAGMENTED_GROUPS", "0") != "1":
+        n_grp = int(n_g.min())
+        assert B % n_grp == 0, (
+            f"[WSPO] batch {B} is not a multiple of the group size {n_grp}; "
+            "mini-batch boundaries cannot land on group edges."
+        )
+        _blocks = uid.view(-1, n_grp)
+        _same = bool(torch.all(_blocks == _blocks[:, :1]))
+        _distinct = int(torch.unique(_blocks[:, 0]).numel()) == int(_blocks.shape[0])
+        assert _same and _distinct, (
+            "[WSPO] GROUPS ARE NOT CONTIGUOUS ALIGNED BLOCKS. A prompt's rollouts would "
+            "be split across mini-batches. Most likely cause: trainer.balance_batch=True "
+            "(it calls DataProto.reorder before compute_advantage) -- WSPO requires "
+            "balance_batch=False. Any other pre-advantage reorder does the same. "
+            f"(contiguous={_same}, one-block-per-group={_distinct}, n={n_grp}, G={G}, B={B}). "
+            "Override only for a deliberate experiment: WSPO_ALLOW_FRAGMENTED_GROUPS=1."
+        )
+
     # ---- group / domain statistics ---------------------------------------
     Rbar_g = torch.bincount(uid, weights=R, minlength=G) / n_g.clamp(min=1)     # [G]
     n_dom = torch.bincount(dom, minlength=D).clamp(min=1)
