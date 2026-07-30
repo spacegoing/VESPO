@@ -616,6 +616,11 @@ class RayPPOTrainer:
         sample_scores = []
         sample_turns = []
         sample_uids = []
+        # val-freq: stable per-problem slot. `uid` is a fresh uuid4 per val
+        # event and validation_shuffle defaults True, so neither uid nor arrival
+        # order identifies a problem across steps. `index` comes from the parquet's
+        # extra_info.index (rl_dataset.py:418) and is the only stable key.
+        self._wspo_val_indices = []
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -680,6 +685,9 @@ class RayPPOTrainer:
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
+            self._wspo_val_indices.extend(
+                test_batch.non_tensor_batch.get("index", [])
+            )
 
             # evaluate using reward_function
             reward_tensor, reward_extra_info = extract_reward(test_batch)
@@ -754,6 +762,34 @@ class RayPPOTrainer:
             metric_dict["val-aux/num_turns/min"] = sample_turns.min()
             metric_dict["val-aux/num_turns/max"] = sample_turns.max()
             metric_dict["val-aux/num_turns/mean"] = sample_turns.mean()
+
+        # ---- val-freq (additive; val-core above is untouched) ----------------
+        try:
+            import recipe.wspo.code.val_freq as _vf
+            import os as _os
+            _idx = getattr(self, "_wspo_val_indices", [])
+            # dict(): reward_extra_infos_dict is a defaultdict — a bare miss would
+            # INSERT a key and thereby add a variable to val-core's metric set.
+            _rei = dict(reward_extra_infos_dict)
+            _scores = _rei.get("acc") or _rei.get("reward") or []
+            if len(_idx) == len(_scores) == len(data_sources) and len(_idx) > 0:
+                _arm = _os.environ.get("WSPO_ARM", "")
+                _out = _os.environ.get("WSPO_VALFREQ_DIR", "")
+                metric_dict.update(
+                    _vf.compute(
+                        data_sources=list(data_sources),
+                        sample_indices=list(_idx),
+                        scores=list(_scores),
+                        step=getattr(self, "global_steps", 0),
+                        out_dir=(_out or None),
+                        arm=(_arm or None),
+                    )
+                )
+            else:
+                # length mismatch is a REAL condition, not a reason to be silent
+                metric_dict["val-freq/status"] = -4.0
+        except Exception:
+            metric_dict["val-freq/status"] = -5.0
 
         return metric_dict
 

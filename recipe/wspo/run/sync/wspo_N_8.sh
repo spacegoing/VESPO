@@ -93,10 +93,13 @@ WSPO_SEED=${WSPO_SEED:-42}
 WSPO_STATE_OUT=${WSPO_STATE_OUT:-/mnt/public_02/lichang93/jd_b200/vespo_dev/wspo_state/${WSPO_ARM}/dtilde_state.json}
 BSPO_STATS_ENABLE=${BSPO_STATS_ENABLE:-0}
 BSPO_STATS_DUMP_DIR=${BSPO_STATS_DUMP_DIR:-/mnt/public_02/lichang93/jd_b200/vespo_dev/wspo_dump/${WSPO_ARM}}
+# val-freq: per-problem success arrays on a fixed (data_source, index) slot.
+# Always on -- it rides the val-core generations already paid for, so it costs no GPU time.
+WSPO_VALFREQ_DIR=${WSPO_VALFREQ_DIR:-/mnt/public_02/lichang93/jd_b200/vespo_dev/wspo_valfreq/${WSPO_ARM}}
 
 ALGO_NAME=$([ "${WSPO_QFLOOR}" = "1" ] && echo "nWSPO-H-W2D" || echo "nWSPO-H")
 
-PROJECT_NAME="wspo_vespo_infra"
+PROJECT_NAME="wspo_experiments"
 EXP_NAME="${WSPO_ARM}_${ALGO_NAME}_dpos${WSPO_DELTA_POS}_g${WSPO_GAMMA}_s${WSPO_SEED}_N_${N}"
 
 
@@ -145,10 +148,11 @@ set_env_var() {
 # WSPO knobs must reach the DRIVER (the band is computed driver-side in the
 # advantage estimator), so they travel in the ray runtime env.
 for _k in WSPO_DELTA_POS WSPO_DELTA_NEG WSPO_GAMMA WSPO_QFLOOR WSPO_ARM WSPO_SEED \
-          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR; do
+          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR; do
     set_env_var "${TEMP_RUNTIME_ENV}" "${_k}" "${!_k}"
 done
 mkdir -p "$(dirname "${WSPO_STATE_OUT}")"
+mkdir -p "${WSPO_VALFREQ_DIR}"
 [ "${BSPO_STATS_ENABLE}" = "1" ] && mkdir -p "${BSPO_STATS_DUMP_DIR}"
 
 if [ -n "${WANDB_RUN_ID}" ]; then
