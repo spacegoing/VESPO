@@ -260,8 +260,8 @@ ray job submit --no-wait \
     trainer.n_gpus_per_node=8 \
     trainer.val_before_train=False \
     trainer.default_local_dir=/mnt/public_02/lichang93/jd_b200/vespo_dev/checkpoints/$PROJECT_NAME/$EXP_NAME \
-    trainer.save_freq=100 \
-    +trainer.max_ckpt_to_keep=3 \
+    trainer.save_freq=16 \
+    +trainer.max_ckpt_to_keep=2 \
     trainer.test_freq=4 \
     trainer.total_epochs=1 \
     trainer.balance_batch=False 2>&1
