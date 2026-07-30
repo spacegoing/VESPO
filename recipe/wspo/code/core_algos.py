@@ -193,9 +193,22 @@ def compute_wspo_advantage(
     # expected size can catch it. WSPO_ROLLOUT_N is exported by the launcher from the
     # same variable that sets actor_rollout_ref.rollout.n, so they cannot drift.
     _size_ok = (_n_exp == 0) or (n_grp == _n_exp)
-    _verified = bool(_blocks_ok and _contig and _size_ok)
+    # ‼ BATCH COMPLETENESS -- the only check that protects p_dom / d_hat(dom).
+    # Those are whole-batch reductions, so every group-level guard above passes on any
+    # subset of whole groups while p_dom quietly becomes a different estimator.
+    _tb = int(os.environ.get('WSPO_TRAIN_BATCH_SIZE', '0') or 0)
+    _B_exp = _tb * _n_exp
+    _batch_ok = (_B_exp == 0) or (B == _B_exp)
+    _verified = bool(_blocks_ok and _contig and _size_ok and _batch_ok)
 
     if os.environ.get("WSPO_ALLOW_FRAGMENTED_GROUPS", "0") != "1":
+        assert _batch_ok, (
+            f"[WSPO] batch B={B} != train_batch_size x rollout.n = {_tb}x{_n_exp} = {_B_exp}. "
+            "p_dom and d_hat(dom) are WHOLE-BATCH reductions, so this is a different "
+            "domain estimator -- and no group-level check can see it, since they all "
+            "pass on any subset of whole groups. It also means d~(dom) is being updated "
+            "more than once per rollout batch, shortening the EMA horizon."
+        )
         assert _size_ok, (
             f"[WSPO] group size {n_grp} != rollout.n {_n_exp}. Every p_g would be computed "
             "on a FRAGMENT of its group, which is a different estimator. This is the "
@@ -282,6 +295,8 @@ def compute_wspo_advantage(
         "wspo/groups_verified": float(_verified),
         "wspo/groups_contiguous": float(_contig),
         "wspo/n_g_expected": float(_n_exp),
+        "wspo/batch_B_expected": float(_B_exp),
+        "wspo/batch_complete": float(_batch_ok),
         "wspo/batch_B": float(B),
         "wspo/n_groups": float(G),
         "wspo/n_g": float(int(n_g.min())),

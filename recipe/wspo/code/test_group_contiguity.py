@@ -108,5 +108,41 @@ chk("groups_verified = 0 when the override bypasses the check", d2.get("wspo/gro
     got=d2.get("wspo/groups_verified"), want=0.0)
 os.environ["WSPO_ALLOW_FRAGMENTED_GROUPS"] = "0"; os.environ.pop("WSPO_ROLLOUT_N", None)
 
+print("9. ‼ p_dom: EVERY group check passes on a SUBSET OF WHOLE GROUPS")
+# 2 whole groups of 4. All group-level guards are satisfied. But if the true batch is
+# 4 groups, p_dom here is a domain estimator over half the data -- and nothing above sees it.
+os.environ["WSPO_ROLLOUT_N"] = "4"
+os.environ.pop("WSPO_TRAIN_BATCH_SIZE", None)
+try:
+    run(INTACT)
+    d = W.last_diagnostics()
+    chk("group checks all GREEN on the subset", d.get("wspo/groups_contiguous") == 1.0 and d.get("wspo/n_g") == 4.0,
+        got=(d.get("wspo/groups_contiguous"), d.get("wspo/n_g")))
+    chk("...yet only 2 of the true 4 groups are present (B=8, not 16)", d.get("wspo/batch_B") == 8.0,
+        got=d.get("wspo/batch_B"), want=8.0)
+except AssertionError as e:
+    chk("group checks all GREEN on the subset", False, got=str(e)[:70])
+
+os.environ["WSPO_TRAIN_BATCH_SIZE"] = "4"     # 4 prompts x 4 rollouts = 16 expected
+try:
+    run(INTACT); chk("incomplete batch CAUGHT once expectation is supplied", False, got="no assert")
+except AssertionError as e:
+    chk("incomplete batch CAUGHT once expectation is supplied", "!= train_batch_size" in str(e))
+    chk("message flags the d~(dom) EMA horizon too", "EMA horizon" in str(e))
+
+os.environ["WSPO_TRAIN_BATCH_SIZE"] = "2"     # 2 x 4 = 8 == B
+try:
+    run(INTACT)
+    d = W.last_diagnostics()
+    chk("complete batch accepted", True)
+    chk("wspo/batch_complete = 1 and batch_B_expected = 8",
+        d.get("wspo/batch_complete") == 1.0 and d.get("wspo/batch_B_expected") == 8.0,
+        got=(d.get("wspo/batch_complete"), d.get("wspo/batch_B_expected")), want=(1.0, 8.0))
+    chk("groups_verified now spans ALL FOUR checks", d.get("wspo/groups_verified") == 1.0,
+        got=d.get("wspo/groups_verified"), want=1.0)
+except AssertionError as e:
+    chk("complete batch accepted", False, got=str(e)[:80])
+os.environ.pop("WSPO_TRAIN_BATCH_SIZE", None); os.environ.pop("WSPO_ROLLOUT_N", None)
+
 print("\n" + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILED: {FAIL}"))
 sys.exit(1 if FAIL else 0)
