@@ -99,7 +99,7 @@ WSPO_VALFREQ_DIR=${WSPO_VALFREQ_DIR:-/mnt/public_02/lichang93/jd_b200/vespo_dev/
 
 ALGO_NAME=$([ "${WSPO_QFLOOR}" = "1" ] && echo "nWSPO-H-W2D" || echo "nWSPO-H")
 
-PROJECT_NAME="wspo_experiments"
+PROJECT_NAME="vespo_experiments"
 EXP_NAME="${WSPO_ARM}_${ALGO_NAME}_dpos${WSPO_DELTA_POS}_g${WSPO_GAMMA}_s${WSPO_SEED}_N_${N}"
 
 
