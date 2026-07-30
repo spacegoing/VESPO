@@ -91,10 +91,14 @@ _LAST_BANDS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 _LAST_DIAG: dict[str, float] = {}
 
 
-def set_worker_bands(eps_pos, eps_neg) -> None:
-    """Called by the loss front-end, immediately before the loss kernel."""
+def set_worker_bands(eps_pos, eps_neg, diag=None) -> None:
+    """Called by the loss front-end, immediately before the loss kernel.
+
+    `diag` carries the DRIVER-side diagnostics across the process boundary. They
+    cannot be read from the module global here: that global lives in the driver.
+    """
     global _WORKER_BANDS
-    _WORKER_BANDS = {"eps_pos": eps_pos, "eps_neg": eps_neg}
+    _WORKER_BANDS = {"eps_pos": eps_pos, "eps_neg": eps_neg, "diag": dict(diag or {})}
 
 
 def take_worker_bands() -> dict:
@@ -254,6 +258,7 @@ def compute_wspo_advantage(
         "wspo/eps_tau_neg_mean": float(eps_neg.mean()),
         "wspo/p_g_mean": float(p_g.mean()),
         "wspo/d_tilde_g_mean": float(dtil_g.mean()),
+        "wspo/batch_B": float(B),
         "wspo/n_groups": float(G),
         "wspo/n_g": float(int(n_g.min())),
         "wspo/frac_groups_below_half": float((p_g < 0.5).to(torch.float64).mean()),
@@ -374,6 +379,6 @@ def compute_policy_loss_wspo(
             "wspo/delta_eff_mean": float((s_clipped - 1.0).mean()),
             "ppo_kl": float((-log_ratio * mask).sum() / mask.sum().clamp(min=1)),
         }
-        for k, v in last_diagnostics().items():
+        for k, v in bands.get("diag", {}).items():
             metrics[k] = v
     return pg_loss, metrics

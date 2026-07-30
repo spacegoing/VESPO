@@ -94,7 +94,9 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         # Hand off via the recipe module, not via a config attribute: BaseConfig
         # freezes a field once set, so an attribute write raises on micro-batch 2.
         recipe.wspo.code.core_algos.set_worker_bands(
-            data["wspo_eps_pos"], data["wspo_eps_neg"]
+            data["wspo_eps_pos"],
+            data["wspo_eps_neg"],
+            diag=(data.meta_info or {}).get("wspo_diag", {}),
         )
 
     fields = ["response_mask", "old_log_probs", "advantages"]

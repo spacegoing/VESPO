@@ -291,6 +291,10 @@ def compute_advantage(
             _eps_pos, _eps_neg = _wspo_ca.pop_last_bands()
             data.batch["wspo_eps_pos"] = _eps_pos
             data.batch["wspo_eps_neg"] = _eps_neg
+            # Diagnostics are computed DRIVER-side; the worker's module global is a
+            # different process and would read empty. meta_info survives select/
+            # slice/chunk (protocol.py:673,719,900), so it reaches the loss.
+            data.meta_info["wspo_diag"] = _wspo_ca.last_diagnostics()
     return data
 
 
