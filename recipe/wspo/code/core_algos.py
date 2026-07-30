@@ -92,6 +92,23 @@ _DUMP_WARNED: bool = False
 # uuid4 per step (vespo trainer.py:280) remapped to batch-local ints -- so nothing in
 # its own arguments identifies a problem across steps.
 _TRAJ_META: dict = {}
+# Filled by the trainer EARLIER in the step than _TRAJ_META (entropys is popped long
+# before the advantage runs), so it needs its own slot: set_traj_meta would otherwise
+# overwrite it. Consumed on read, so a failed step cannot leak into the next shard.
+_TRAJ_EXTRA: dict = {}
+
+
+def set_traj_extra(**kw) -> None:
+    """Trainer-side: per-trajectory quantities that exist only earlier in the step."""
+    global _TRAJ_EXTRA
+    _TRAJ_EXTRA.update(kw)
+
+
+def take_traj_extra() -> dict:
+    global _TRAJ_EXTRA
+    e = _TRAJ_EXTRA
+    _TRAJ_EXTRA = {}      # consume: never carry a stale step's values forward
+    return e
 
 
 def set_traj_meta(**kw) -> None:
@@ -331,8 +348,10 @@ def compute_wspo_advantage(
             os.makedirs(dd, exist_ok=True)
             _a = int(_H_STATE.acount.get(0, 0))
             _f = os.path.join(dd, f"iter_{_a:06d}.npz")
+            _extra = take_traj_extra()
             _np.savez_compressed(
                 _f,
+                **_extra,
                 # --- axis label: acount is the TRAINING-ITERATION index, which is the
                 #     axis the d~ ramp advances on. NOT the console step:N mini-batch axis.
                 acount=_np.int64(_a),

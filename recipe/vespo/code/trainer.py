@@ -398,6 +398,28 @@ class ISReshapeTrainer(RayPPOTrainer):
                                 "perf/mfu/actor_infer": old_log_prob_mfu,
                             }
                             batch_metrics.update(old_log_prob_metrics)
+                            # ---- WSPO DUMP HOOK (additive; no effect on training) ----
+                            # PURPOSE: per-trajectory entropy for the WSPO dump. `entropys`
+                            #   is popped on the next line, so this is the last point it
+                            #   exists; the advantage runs ~60 lines later and cannot see it.
+                            # INTERACTION: reads `entropys` and `response_masks` only, and
+                            #   writes solely into the WSPO recipe's module slot. Nothing is
+                            #   added to `old_log_prob`, the batch, or the trainer's metrics.
+                            # NON-INTERFERENCE: `entropy_agg` / `actor/entropy` above are
+                            #   computed before this and are untouched; the pop below is
+                            #   unchanged, so the batch reaching the loss is bit-identical.
+                            #   Gated on adv_estimator=="wspo", so inert for every VeSPO run.
+                            if str(self.config.algorithm.adv_estimator) == "wspo":
+                                try:
+                                    from recipe.wspo.code import core_algos as _wspo_ca
+                                    _em = response_masks.to(entropys.dtype)
+                                    _wspo_ca.set_traj_extra(
+                                        entropy_traj=(
+                                            (entropys * _em).sum(-1) / _em.sum(-1).clamp(min=1)
+                                        ).detach().float().cpu().numpy()
+                                    )
+                                except Exception:
+                                    pass   # observation must never break training
                             old_log_prob.batch.pop("entropys")
                             if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
                                 raise ValueError(
