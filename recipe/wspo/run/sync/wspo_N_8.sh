@@ -106,6 +106,8 @@ WSPO_ROLLOUT_N=${WSPO_ROLLOUT_N:-8}
 # checks cannot: they all pass on a subset of whole groups, while p_dom would silently
 # become a different estimator.
 WSPO_TRAIN_BATCH_SIZE=${WSPO_TRAIN_BATCH_SIZE:-$BATCH_SIZE}
+# Pin the tree in every dump shard, so a shard identifies its code without a lookup.
+WSPO_GIT_SHA=${WSPO_GIT_SHA:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}
 VAL_N=${VAL_N:-32}
 ALGO_NAME=$([ "${WSPO_QFLOOR}" = "1" ] && echo "nWSPO-H-W2D" || echo "nWSPO-H")
 
@@ -158,7 +160,7 @@ set_env_var() {
 # WSPO knobs must reach the DRIVER (the band is computed driver-side in the
 # advantage estimator), so they travel in the ray runtime env.
 for _k in WSPO_DELTA_POS WSPO_DELTA_NEG WSPO_GAMMA WSPO_QFLOOR WSPO_ARM WSPO_SEED \
-          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR VAL_N WSPO_ROLLOUT_N WSPO_TRAIN_BATCH_SIZE; do
+          WSPO_STATE_OUT BSPO_STATS_ENABLE BSPO_STATS_DUMP_DIR WSPO_VALFREQ_DIR VAL_N WSPO_ROLLOUT_N WSPO_TRAIN_BATCH_SIZE WSPO_GIT_SHA; do
     set_env_var "${TEMP_RUNTIME_ENV}" "${_k}" "${!_k}"
 done
 mkdir -p "$(dirname "${WSPO_STATE_OUT}")"

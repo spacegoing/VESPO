@@ -87,6 +87,17 @@ _WORKER_BANDS: Optional[dict] = None
 # Warn-once latch for the per-iteration dump. The dump is OBSERVATION: a failure
 # in it must never propagate into training, and must never spam the log either.
 _DUMP_WARNED: bool = False
+# Per-trajectory identity + step counters, set by the DRIVER immediately before the
+# estimator runs. The estimator only receives (rewards, mask, uid), and uid is a fresh
+# uuid4 per step (vespo trainer.py:280) remapped to batch-local ints -- so nothing in
+# its own arguments identifies a problem across steps.
+_TRAJ_META: dict = {}
+
+
+def set_traj_meta(**kw) -> None:
+    """Driver-side: stash problem identity and step counters for the dump."""
+    global _TRAJ_META
+    _TRAJ_META = dict(kw)
 _LAST_BANDS: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 _LAST_DIAG: dict[str, float] = {}
 
@@ -325,6 +336,19 @@ def compute_wspo_advantage(
                 # --- axis label: acount is the TRAINING-ITERATION index, which is the
                 #     axis the d~ ramp advances on. NOT the console step:N mini-batch axis.
                 acount=_np.int64(_a),
+                # ‼ BOTH counters, because this codebase has three on different units.
+                # A shard must pin its own x-position without arithmetic.
+                global_steps=_np.int64(_TRAJ_META.get("global_steps", -1)),
+                updates_per_batch=_np.int64(_TRAJ_META.get("updates_per_batch", -1)),
+                # tree pin: a shard identifies the code that produced it, no lookup
+                git_sha=_np.str_(os.environ.get("WSPO_GIT_SHA", "")),
+                # ‼ stable problem identity. uid above is batch-local and per-step; these
+                # are the dataset's own row identity, so a problem is trackable across
+                # steps and matchable across arms. Convention mirrors val-freq's
+                # (data_source, index) key.
+                problem_idx=_TRAJ_META.get("problem_idx", _np.zeros(0, dtype=_np.int64)),
+                data_source_code=_TRAJ_META.get("ds_code", _np.zeros(0, dtype=_np.int64)),
+                data_source_uniques=_TRAJ_META.get("ds_uniques", _np.zeros(0, dtype=object)),
                 # --- per group [G]
                 p_g=p_g.detach().cpu().numpy(),
                 q_g=q_g.detach().cpu().numpy(),
@@ -405,12 +429,32 @@ def compute_policy_loss_wspo(
     with torch.no_grad():
         drift = s_tau - 1.0
         binds = drift.abs() > eps_tau
+        above, below = drift > eps_tau, drift < -eps_tau
         pos, neg = adv_tau > 0, adv_tau < 0
         f = lambda m: float(m.to(dt).mean()) if m.any() else 0.0
+        # ‼ 2x2 = advantage sign x clip side. delta is advantage-sign-asymmetric, and the
+        # two tails crossed with adv sign separate "running AWAY from good actions" from
+        # "running TOWARD bad ones" -- opposite failure modes, opposite delta implications.
+        # A single |drift|>eps counter sums them and loses the calibration semantics.
+        g = lambda m, sel: float((m & sel).to(dt).sum() / sel.to(dt).sum()) if sel.any() else 0.0
+        # s_tau quantiles: the mean is outlier-dominated (median ~1.01 while single steps
+        # spike to 80-250), so it cannot separate one exploded trajectory from real drift.
+        # The vector carries tail SHAPE -- how hard the clamp bites, not just how often --
+        # which is what replaces any per-trajectory s capture.
+        _sq = torch.quantile(s_tau.to(torch.float32),
+                             torch.tensor([0.5, 0.9, 0.99], device=s_tau.device))
         metrics = {
             "wspo/cf_pos": f(binds[pos]) if pos.any() else 0.0,
             "wspo/cf_neg": f(binds[neg]) if neg.any() else 0.0,
             "wspo/cf_all": f(binds),
+            "wspo/cf_pos_above": g(above, pos),
+            "wspo/cf_pos_below": g(below, pos),
+            "wspo/cf_neg_above": g(above, neg),
+            "wspo/cf_neg_below": g(below, neg),
+            "wspo/s_tau_p50": float(_sq[0]),
+            "wspo/s_tau_p90": float(_sq[1]),
+            "wspo/s_tau_p99": float(_sq[2]),
+            "wspo/s_tau_max": float(s_tau.max()),
             "wspo/eps_tau_mean": float(eps_tau.mean()),
             "wspo/s_tau_mean": float(s_tau.mean()),
             "wspo/drift_abs_mean": float(drift.abs().mean()),

@@ -251,6 +251,22 @@ def compute_advantage(
         # the loss runs in the workers; each process needs its own registration.
         if str(adv_estimator) == "wspo":
             import recipe.wspo.code.core_algos  # noqa: F401
+            # Stash per-trajectory identity for the dump. The estimator receives only
+            # (rewards, mask, uid); uid is a per-step uuid4 remapped to batch-local ints,
+            # so nothing it sees identifies a problem across steps.
+            import numpy as _np
+            _nt = data.non_tensor_batch
+            _kw = {"global_steps": int((data.meta_info or {}).get("global_steps", -1))}
+            _raw = _nt.get("extra_info")
+            if _raw is not None:
+                _kw["problem_idx"] = _np.array(
+                    [int(e.get("processed_index", -1)) if isinstance(e, dict) else -1 for e in _raw],
+                    dtype=_np.int64)
+            _ds = _nt.get("data_source")
+            if _ds is not None:
+                _u, _c = _np.unique(_np.asarray(_ds, dtype=object).astype(str), return_inverse=True)
+                _kw["ds_uniques"], _kw["ds_code"] = _u.astype(object), _c.astype(_np.int64)
+            recipe.wspo.code.core_algos.set_traj_meta(**_kw)
         adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
         adv_kwargs = {
             "token_level_rewards": data.batch["token_level_rewards"],
