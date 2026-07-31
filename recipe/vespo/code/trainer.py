@@ -532,7 +532,7 @@ class ISReshapeTrainer(RayPPOTrainer):
                         #              that slept around the LATE save broke exactly that invariant.)
                         # The default (late) save at ~line 655 runs with vLLM awake (~104 GiB
                         # torch-reserved) and must reload 16.9 GiB, which is the OOM.
-                        if os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC") == "1":
+                        if os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC", "1") != "0":
                             _upb = self._policy_updates_per_batch()
                             _will_be_last = (self.global_steps + _upb) >= total_policy_updates
                             if self.config.trainer.save_freq > 0 and (
@@ -683,7 +683,7 @@ class ISReshapeTrainer(RayPPOTrainer):
                     redundant_time=self.config.trainer.esi_redundant_time,
                 )
                 if (
-                    os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC") != "1"
+                    os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC", "1") == "0"
                     and self.config.trainer.save_freq > 0
                     and (
                         is_last_step

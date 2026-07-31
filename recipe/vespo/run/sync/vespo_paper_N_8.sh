@@ -70,7 +70,10 @@ export NCCL_ASYNC_ERROR_HANDLING=1
 #    ~12 per replica, i.e. LATENCY-bound, so its per-request cost is not representative -- 19,200
 #    requests saturate the replicas and are THROUGHPUT-bound.
 #
-# 5. save_freq  100 -> 11,  max_ckpt_to_keep = 3
+# 5. save_freq  100 -> ${TEST_FREQ}  (ALIGNED WITH test_freq),  max_ckpt_to_keep = 3
+#    save_freq now defaults to test_freq so every validation has a co-located checkpoint and the
+#    best-scoring step is recoverable. This makes EVERY save follow a validation, which is only
+#    safe because recipe/vespo/code/trainer.py now sleeps/wakes vLLM around _save_checkpoint().
 #    Saving alongside every validation so a resume never loses more than 11 batches (this run has
 #    been restarted several times) and so the accuracy-selected step has a nearby checkpoint.
 #    17 saves x ~170 s ~ +2.5% wall-clock. Disk stays bounded at 3 x 398 GiB ~ 1.2 TiB by
@@ -118,7 +121,33 @@ VLLM_INFER_TP=2
 
 # Memory Configuration
 offload=True
-gpu_memory_utilization=0.75
+# 0.75 -> 0.80. NOT a workaround: the save-after-validation OOM is fixed structurally by
+#    saving while the rollout engine is still asleep (recipe/vespo/code/trainer.py, restores
+#    upstream RayPPOTrainer.fit ordering at ray_trainer.py:1761). Utilization is therefore
+#    free to rise. 0.80 measured 8.92 GiB peak headroom; 0.85 left only 1.61 GiB, so 0.80.
+#
+# _save_checkpoint() -> megatron_utils.py:641 load_megatron_model_to_gpu() needs ~6.75 GiB to pull
+# the param_offload'ed weights back. vLLM reserves gpu_memory_utilization x 139.8 GiB up front and
+# holds it for the life of the engine, so at 0.75 only ~35 GiB is left for the trainer -- and once
+# responses lengthen, that ran out (jobs pt-wx1ewnu9, pt-jbexb1fc: 1.57-2.29 GiB free, then a
+# livelock retrying the reload).
+#
+# Do NOT try to free it around the save instead. Both engine-side routes are dead ends:
+#   * release_kv_cache_replicas() is a NO-OP -- verl/workers/rollout/vllm_rollout/
+#     vllm_async_server.py:835-845 has an empty body and a "TODO: support true release of kv_cache".
+#     It reports "kv released in 0.0s" and frees nothing, which is why step 66 survived (headroom by
+#     luck at short response lengths) and step 98 did not.
+#   * sleep_replicas() does free memory, but nothing in the fit loop can wake it: wake_up_replicas()
+#     has zero callers and wedged all three runs on 2026-07-30 16:14 (save completed, iteration never
+#     finished). update_weights() restores the engine on the normal path, but its release/resume
+#     kv_cache steps are the same no-op stubs.
+#
+# Cost of 0.60, from the KV arithmetic in reports/vllm_kv_cache_math.html (96 KiB/token/engine):
+#   util 0.75 -> KV ~70.4 GiB -> 1.54M tok/engine -> ~93 concurrent seqs @16k ctx, ~295 @5k
+#   util 0.60 -> KV ~49.4 GiB -> 1.08M tok/engine -> ~65 concurrent seqs @16k ctx, ~207 @5k
+# and trainer headroom 35 GiB -> 56 GiB, i.e. ~8x the 6.75 GiB the save needs. Validation stays
+# throughput-bound (600 seqs/engine queued vs ~207 resident), so expect it modestly slower, not 1.5x.
+gpu_memory_utilization=${GPU_MEM_UTIL:-0.80}
 
 # Batch Size Configuration
 BATCH_SIZE=2048
@@ -152,7 +181,12 @@ K_NEG=${K_NEG:-3.0}
 LAMBDA_NEG=${LAMBDA_NEG:-2.0}
 
 PROJECT_NAME="vespo_experiments"
-EXP_NAME="${ALGO}_${ROUTING_REPLAY_MODE}_${OBJECT}_${DATASET}_${MODEL}_${K_POS}_${LAMBDA_POS}_${K_NEG}_${LAMBDA_NEG}_N_${N}_paper_valn${VAL_N}"
+# EXP_SUFFIX: appended to EXP_NAME (empty by default => byte-identical to before).
+# Its ONLY purpose is to give a run its own trainer.default_local_dir. Use it when you want a
+# run that must NOT resume from an existing checkpoint tree -- e.g. the from-scratch twin of a
+# resumed run, where the whole point is that the two trajectories are independent.
+EXP_SUFFIX=${EXP_SUFFIX:-}
+EXP_NAME="${ALGO}_${ROUTING_REPLAY_MODE}_${OBJECT}_${DATASET}_${MODEL}_${K_POS}_${LAMBDA_POS}_${K_NEG}_${LAMBDA_NEG}_N_${N}_paper_valn${VAL_N}${EXP_SUFFIX}"
 
 
 # ============ Ray Configuration ============
@@ -302,7 +336,7 @@ ray job submit --no-wait \
     trainer.n_gpus_per_node=8 \
     trainer.val_before_train=False \
     trainer.default_local_dir=/mnt/public_02/lichang93/jd_b200/vespo_dev/checkpoints/$PROJECT_NAME/$EXP_NAME \
-    trainer.save_freq=${SAVE_FREQ:-11} \
+    trainer.save_freq=${SAVE_FREQ:-${TEST_FREQ:-11}} \
     +trainer.max_ckpt_to_keep=3 \
     trainer.test_freq=${TEST_FREQ:-11} \
     trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-188} \
