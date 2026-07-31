@@ -47,7 +47,7 @@ dies with a CUDA OOM once responses lengthen. That regression was invisible to
 ``git diff`` (the override lives in a different file than the method it replaces).
 Verify the ordering after any edit to this file with:
 
-    python3 refract_ops/tools/method_diff.py \\
+    python3 recipe/vespo/tools/method_diff.py \\
         verl/trainer/ppo/ray_trainer.py RayPPOTrainer     fit \\
         recipe/vespo/code/trainer.py    ISReshapeTrainer  fit
 
