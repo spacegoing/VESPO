@@ -1,0 +1,281 @@
+<title>VESPO checkpoint-save OOM — callstack, memory model, resolution</title>
+<style>
+:root{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1;--vllm:#3d6b8f;--trn:#8f5a3d;--free:#dcdcd6}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120;--vllm:#6e9cc4;--trn:#c08a63;--free:#33312e}
+}
+:root[data-theme=dark]{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120;--vllm:#6e9cc4;--trn:#c08a63;--free:#33312e}
+:root[data-theme=light]{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1;--vllm:#3d6b8f;--trn:#8f5a3d;--free:#dcdcd6}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.68 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:44px 22px 100px}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.02em}
+h2{font-size:19px;margin:46px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line)}
+h3{font-size:15px;margin:26px 0 8px;color:var(--acc)}
+.sub{color:var(--mut);font-size:13.5px;margin-bottom:26px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:7px;padding:12px;overflow-x:auto;font:11.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;margin:9px 0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:12.5px ui-monospace,Menlo,monospace}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px;display:block;overflow-x:auto}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:top}
+th{font-weight:600;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+td.w{white-space:normal;min-width:260px}
+.n{font-variant-numeric:tabular-nums}
+.ok{color:var(--acc);font-weight:600}.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn);font-weight:600}
+.key{border-left:3px solid var(--acc);padding-left:14px;margin:16px 0}
+.note{border-left:3px solid var(--warn);padding-left:14px;margin:16px 0}
+.crit{border-left:3px solid var(--bad);padding-left:14px;margin:16px 0}
+.eq{font:13px/1.7 ui-monospace,Menlo,monospace;background:var(--code);padding:12px 15px;border-radius:6px;border:1px solid var(--line);margin:10px 0;overflow-x:auto}
+.eqn{color:var(--mut);float:right;font-size:11px}
+.big{background:var(--card);border:2px solid var(--bad);border-radius:9px;padding:16px 20px;margin:18px 0}
+ol li,ul li{margin:6px 0}
+.src{font-size:11.5px;color:var(--mut);margin-top:4px}
+</style>
+<div class="wrap">
+<h1>VESPO checkpoint-save OOM — callstack, memory model, and resolution</h1>
+<div class="sub">Qwen3-30B-A3B-Base · 8×8 H200 (139.80 GiB) · verl engine-worker stack + vLLM 0.24 ·
+every figure sourced in <a href="#appendix">Appendix A</a>.</div>
+
+<div class="big">
+<b>Result.</b> A checkpoint save issued while the rollout engine is awake requires
+<b>167.2 GiB</b> on a <b>139.8 GiB</b> card. The requirement is not marginal and not transient — it is
+arithmetically unsatisfiable, and no amount of waiting changes it (§6). Lowering
+<code>gpu_memory_utilization</code> to 0.60 does not remove the overlap, it only changes how far the
+trainer gets before dying. Issuing the save in the window where the engine is <i>already asleep</i>
+(<b>54.4 GiB</b> total) removes it entirely, and makes save-time headroom independent of utilization,
+which permits <b>u = 0.85</b> (measured) instead of 0.60 — <b>+68% KV cache</b>.
+</div>
+
+<h2>1 · Notation</h2>
+<table>
+<tr><th>symbol</th><th>meaning</th><th>definition / source</th><th class="n">value</th></tr>
+<tr><td><code>M</code></td><td class="w">total device memory, one H200</td><td class="w"><code>torch.cuda.mem_get_info()[1]</code></td><td class="n">139.80 GiB</td></tr>
+<tr><td><code>u</code></td><td class="w">vLLM <code>gpu_memory_utilization</code></td><td class="w">config knob</td><td class="n">0.60 … 0.85</td></tr>
+<tr><td><code>R(u)</code></td><td class="w">memory vLLM <i>requests</i></td><td class="w"><code>R(u) = ⌈M · u⌉</code> — <code>vllm/v1/worker/utils.py:410</code></td><td class="n">104.85 @ u=.75</td></tr>
+<tr><td><code>K(u)</code></td><td class="w">KV-cache pool</td><td class="w"><code>K = R − N</code> — <code>gpu_worker.py:489</code></td><td class="n">72.12 @ u=.75</td></tr>
+<tr><td><code>N</code></td><td class="w">vLLM non-KV (weights + activation peak + non-torch)</td><td class="w"><code>N = W<sub>v</sub> + A + T</code> — <code>gpu_worker.py:459</code></td><td class="n">32.73 (const)</td></tr>
+<tr><td><code>W<sub>v</sub></code></td><td class="w">vLLM model weights, per GPU</td><td class="w"><code>P·2/TP</code>, P=30.53e9, TP=2</td><td class="n">28.44</td></tr>
+<tr><td><code>V<sub>on</sub></code></td><td class="w">vLLM process footprint, <b>awake</b></td><td class="w">measured, sums both <code>VLLM::Worker_TP*</code> per GPU</td><td class="n">116.8–118.5</td></tr>
+<tr><td><code>V<sub>off</sub></code></td><td class="w">vLLM process footprint, <b>asleep</b></td><td class="w">measured, after <code>sleep(level=1)</code></td><td class="n">4.0–4.5</td></tr>
+<tr><td><code>B<sub>d</sub></code></td><td class="w">Megatron dense buffer (one half)</td><td class="w"><code>param_data_size · 2 B</code></td><td class="n">1.4472</td></tr>
+<tr><td><code>B<sub>e</sub></code></td><td class="w">Megatron expert (MoE) buffer (one half)</td><td class="w"><code>L·(E/EP)·3·(h·m)·2 B</code></td><td class="n">6.7500</td></tr>
+<tr><td><code>C</code></td><td class="w">Megatron restore cost, grad + param</td><td class="w"><code>C = 2(B<sub>d</sub> + B<sub>e</sub>)</code>, <code>load_grad=True</code></td><td class="n">16.394</td></tr>
+<tr><td><code>S</code></td><td class="w">trainer peak to <i>complete</i> a save</td><td class="w">measured; <code>C</code> + HF-convert + serialize</td><td class="n">50.38</td></tr>
+<tr><td><code>L,E,EP,h,m</code></td><td class="w">layers, experts, expert-parallel, hidden, moe_intermediate</td><td class="w"><code>config.json</code> + launch args</td><td class="n">48, 128, 8, 2048, 768</td></tr>
+</table>
+
+<h2>2 · The failing allocation, derived from configuration</h2>
+<p>Megatron shards MoE experts over <code>EP</code> and keeps one contiguous buffer per parameter group.
+For one GPU:</p>
+<div class="eq"><span class="eqn">(1)</span>
+B<sub>e</sub> = L · (E / EP) · 3 · (h · m) · 2 bytes<br>
+&nbsp;&nbsp;&nbsp;&nbsp; = 48 · (128 / 8) · 3 · (2048 · 768) · 2<br>
+&nbsp;&nbsp;&nbsp;&nbsp; = 3,623,878,656 params · 2 B = 7,247,757,312 B = <b>6.7500 GiB</b>
+</div>
+<div class="eq"><span class="eqn">(2)</span>
+B<sub>d</sub> = 776,943,616 params · 2 B = <b>1.4472 GiB</b> &nbsp; <span style="color:var(--mut)">(attention + embed + lm_head, TP=2)</span>
+</div>
+<p><code>transformer_impl.py:630</code> calls <code>load_megatron_model_to_gpu(self.module, <b>load_grad=True</b>)</code>,
+so both the gradient and parameter halves are restored, for both buffer groups:</p>
+<div class="eq"><span class="eqn">(3)</span>
+C = 2 · (B<sub>d</sub> + B<sub>e</sub>) = 2 · (1.4472 + 6.7500) = 2 · 8.1972 = <b>16.394 GiB</b>
+</div>
+<div class="key"><b>Verification.</b> The log records <i>"Tried to allocate 6.75 GiB"</i> — equation (1) to
+4 decimals. The instrumented probe reports <code>param_data_size=3623878656 (6.7500GiB @ 2B/elt)</code>
+and <code>dtype=torch.bfloat16</code>. The torch memory snapshot, taken independently in the worker
+process, attributes <b>8.197 + 8.197 GiB</b> to <code>megatron_utils.py:667</code> (grad) and
+<code>:679</code> (param) — equation (3) split into its two halves.
+<div class="src">Sources: A.1 (OOM text), A.4 (probe), A.5 (snapshot).</div></div>
+
+<h2>3 · vLLM's memory, derived from its own accounting code</h2>
+<div class="eq"><span class="eqn">(4)</span>
+R(u) = ⌈M · u⌉ &nbsp;&nbsp;<span style="color:var(--mut)">— <code>vllm/v1/worker/utils.py:410</code>, <code>request_memory()</code></span><br>
+K(u) = R(u) − N &nbsp;&nbsp;<span style="color:var(--mut)">— <code>vllm/v1/worker/gpu_worker.py:489</code></span><br>
+N = A<sub>nontorch</sub> + A<sub>peak</sub> + W<sub>v</sub> &nbsp;&nbsp;<span style="color:var(--mut)">— <code>gpu_worker.py:459</code></span>
+</div>
+<p>Measured across a four-point utilization sweep, from vLLM's own DEBUG output:</p>
+<table>
+<tr><th class="n">u</th><th class="n">R(u) predicted</th><th class="n">R(u) logged</th><th class="n">K(u) logged</th><th class="n">N = R − K</th></tr>
+<tr><td class="n">0.60</td><td class="n">83.88</td><td class="n">83.88</td><td class="n">51.15</td><td class="n">32.73</td></tr>
+<tr><td class="n">0.70</td><td class="n">97.86</td><td class="n">97.86</td><td class="n">65.13</td><td class="n">32.73</td></tr>
+<tr><td class="n">0.75</td><td class="n">104.85</td><td class="n">104.85</td><td class="n">72.12</td><td class="n">32.73</td></tr>
+<tr><td class="n">0.80</td><td class="n">111.84</td><td class="n">111.84</td><td class="n">79.11</td><td class="n">32.73</td></tr>
+</table>
+<p>Equation (4) is exact at every point, and <code>N</code> is constant at <b>32.73 GiB</b> — consistent
+with <code>W<sub>v</sub></code> = 28.44 (computed) plus ~4.29 of activation/non-torch.</p>
+<div class="note"><b>R is what vLLM requests; V<sub>on</sub> is what the process holds.</b> A TP=2 engine
+spans two GPUs with <b>two</b> worker processes, and both hold memory on both GPUs. Summing them:
+<code>V<sub>on</sub></code> = 116.8–118.5 GiB, i.e. <code>R + ~12</code> GiB of per-process CUDA context,
+graph pools and allocator overhead across the two workers.
+<div class="src">Source A.3. PyTorch's OOM text names a single PID and therefore mis-attributes; the
+per-process sampler is authoritative.</div></div>
+
+<h2>4 · Memory at each stage of one training iteration</h2>
+<p>All stage anchors are in <code>recipe/vespo/code/trainer.py</code>. Bars are to scale; the dashed line
+is the 139.80 GiB card.</p>
+<svg viewBox="0 0 980 206.79000000000002" width="100%" style="max-width:980px"><line x1="0" y1="146.79000000000002" x2="980" y2="146.79000000000002" stroke="var(--line)"/><line x1="0" y1="0.0" x2="980" y2="0.0" stroke="var(--bad)" stroke-dasharray="4 3"/><text x="984" y="4.0" font-size="9" fill="var(--bad)"></text><g transform="translate(8,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-122.85000000000001" width="118" height="122.85000000000001" fill="var(--vllm)"/><rect x="0" y="-124.95" width="118" height="2.1" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">generate_sequences</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">vLLM awake</text></g><g transform="translate(144,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-4.2" width="118" height="4.2" fill="var(--vllm)"/><rect x="0" y="-6.300000000000001" width="118" height="2.1" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">sleep_replicas() :311</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">vLLM ASLEEP</text></g><g transform="translate(280,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-4.2" width="118" height="4.2" fill="var(--vllm)"/><rect x="0" y="-56.7" width="118" height="52.5" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">_update_actor() :517</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">trainer peak</text></g><g transform="translate(416,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-4.2" width="118" height="4.2" fill="var(--vllm)"/><rect x="0" y="-57.120000000000005" width="118" height="52.92" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">← FIX saves here</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">54.4 / 139.8 ✓</text></g><g transform="translate(552,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-122.85000000000001" width="118" height="122.85000000000001" fill="var(--vllm)"/><rect x="0" y="-128.10000000000002" width="118" height="5.25" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">update_weights() :556</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">vLLM awake again</text></g><g transform="translate(688,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-122.85000000000001" width="118" height="122.85000000000001" fill="var(--vllm)"/><rect x="0" y="-128.10000000000002" width="118" height="5.25" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">_validate() :675</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">vLLM awake</text></g><g transform="translate(824,146.79000000000002)"><rect x="0" y="-146.79000000000002" width="118" height="146.79000000000002" fill="var(--free)" stroke="var(--line)"/><rect x="0" y="-122.85000000000001" width="118" height="122.85000000000001" fill="var(--vllm)"/><rect x="0" y="-146.79000000000002" width="118" height="23.94" fill="var(--trn)"/><text x="59.0" y="16" text-anchor="middle" font-size="10.5" fill="var(--fg)">default save :721</text><text x="59.0" y="29" text-anchor="middle" font-size="9.5" fill="var(--mut)">needs 50.4, has 22.8</text></g><text x="4" y="12" font-size="10" fill="var(--bad)">139.80 GiB card capacity</text></svg>
+<p style="font-size:12.5px;color:var(--mut)">
+<span style="display:inline-block;width:10px;height:10px;background:var(--vllm)"></span> vLLM &nbsp;
+<span style="display:inline-block;width:10px;height:10px;background:var(--trn)"></span> trainer &nbsp;
+<span style="display:inline-block;width:10px;height:10px;background:var(--free)"></span> free</p>
+
+<table>
+<tr><th>#</th><th>stage</th><th>code anchor</th><th class="n">vLLM</th><th class="n">trainer</th><th class="n">total</th><th>state</th></tr>
+<tr><td>1</td><td>generation</td><td><code>trainer.py:307</code> <code>generate_sequences</code></td><td class="n">117.0</td><td class="n">~2</td><td class="n">119</td><td>engine awake</td></tr>
+<tr><td>2</td><td><b>sleep</b></td><td><code>trainer.py:311</code> <code>sleep_replicas()</code></td><td class="n ok">4.0</td><td class="n">~2</td><td class="n">6</td><td class="ok">engine asleep</td></tr>
+<tr><td>3</td><td>actor update</td><td><code>trainer.py:517</code> <code>_update_actor()</code></td><td class="n">4.0</td><td class="n">50.0</td><td class="n">54</td><td>trainer peak</td></tr>
+<tr><td>3b</td><td class="ok"><b>EARLY SAVE (fix)</b></td><td><code>trainer.py:550</code></td><td class="n">4.0</td><td class="n">50.4</td><td class="n ok">54.4</td><td class="ok">fits, 85 GiB spare</td></tr>
+<tr><td>4</td><td>weight sync — <b>wakes engine</b></td><td><code>trainer.py:556</code> <code>update_weights()</code></td><td class="n bad">117.0</td><td class="n">~5</td><td class="n">122</td><td>engine awake</td></tr>
+<tr><td>5</td><td>validation</td><td><code>trainer.py:675</code> <code>_validate()</code></td><td class="n">117.0</td><td class="n">~5</td><td class="n">122</td><td>engine awake</td></tr>
+<tr><td>6</td><td class="bad"><b>DEFAULT SAVE</b></td><td><code>trainer.py:721</code> <code>_save_checkpoint()</code></td><td class="n bad">117.0</td><td class="n bad">needs 50.4, gets 22.8</td><td class="n bad">167.2</td><td class="bad">OOM</td></tr>
+</table>
+
+<h3>The inequality</h3>
+<div class="eq"><span class="eqn">(5)</span>
+<b>late save:</b>&nbsp; V<sub>on</sub> + S = 116.81 + 50.38 = <b>167.19 GiB</b> &nbsp;&gt;&nbsp; M = 139.80 &nbsp;&nbsp;<b class="bad">deficit 27.39 GiB</b><br>
+<b>early save:</b> V<sub>off</sub> + S = &nbsp;&nbsp;4.01 + 50.38 = <b>&nbsp;54.39 GiB</b> &nbsp;&lt;&nbsp; M = 139.80 &nbsp;&nbsp;<b class="ok">headroom 85.41 GiB</b>
+</div>
+<p>Available to the trainer at the late save is <code>M − V<sub>on</sub></code> = 139.80 − 116.81 =
+<b>22.99 GiB</b>, against <code>S</code> = 50.38 required. The trainer therefore dies <i>partway through</i>
+the save — measured stall at <b>22.85 GiB</b> allocated — which is why the reported failing allocation is a
+<b>594 MiB</b> serialization buffer rather than the 6.75 GiB expert buffer. Both are the same event: the
+card is full.
+<span class="src">Sources: A.1, A.3, A.4.</span></p>
+
+<h2>5 · Complete callstack</h2>
+<p>Driver frames (<code>TaskRunner</code>) → ray boundary → worker frames (<code>WorkerDict</code>).
+Verbatim from the extract, ray-session paths elided.</p>
+<pre>recipe/vespo/code/main_ppo.py:109   in main            run_is_reshape_ppo(config)
+recipe/vespo/code/main_ppo.py:149   in run_is_reshape   ray.get(runner.run.remote(config))
+ray/_private/worker.py:2968         in get
+ray/_private/worker.py:1050         in get_objects      raise value.as_instanceof_cause()
+  ray.exceptions.RayTaskError(OutOfMemoryError): ray::TaskRunner.run()
+recipe/vespo/code/main_ppo.py:329   in run              trainer.fit()
+recipe/vespo/code/trainer.py:630    in fit              self._save_checkpoint()          &lt;- STAGE 6
+verl/trainer/ppo/ray_trainer.py:1061 in _save_checkpoint self.actor_rollout_wg.save_checkpoint(...)
+verl/single_controller/ray/base.py:56 in __call__       output = ray.get(output)
+  ray.exceptions.RayTaskError(OutOfMemoryError): ray::WorkerDict.actor_rollout_save_checkpoint()
+verl/single_controller/ray/base.py:939        in func
+verl/single_controller/base/decorator.py:431  in inner
+verl/utils/transferqueue_utils.py:327         in inner
+verl/workers/engine_workers.py:717  in save_checkpoint  self.actor.save_checkpoint(...)
+verl/workers/engine_workers.py:439  in save_checkpoint  return self.engine.save_checkpoint(...)
+verl/workers/engine/megatron/transformer_impl.py:630 in save_checkpoint
+                                       load_megatron_model_to_gpu(self.module, load_grad=True)
+torch/utils/_contextlib.py:124      in decorate_context
+verl/utils/megatron_utils.py:641    in load_megatron_model_to_gpu
+                                       buffer.param_data.storage().resize_(buffer.param_data_size)
+torch/storage.py:1266               in resize_          self._resize_(size)
+torch/storage.py:1270               in _resize_         self._untyped_storage.resize_(size * elt_size)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 6.75 GiB.
+  GPU 0 has a total capacity of 139.80 GiB of which 272.88 MiB is free.
+  this process has 14.92 GiB memory in use. Process 4782 has 124.55 GiB memory in use.</pre>
+<div class="key"><b>Both failing production runs share this stack.</b> Normalised, they differ in exactly
+three lines, all line-number shifts from local edits (<code>trainer.py</code> 630↔705,
+<code>ray_trainer.py</code> 1061↔1081, <code>_base.py</code> 449↔456 — the same
+<code>result()</code> call). Every semantic frame is identical, so the two runs are one defect.
+<div class="src">Sources: A.1, A.2.</div></div>
+
+<h3>Why the engine is awake at stage 6 — the wake path</h3>
+<pre>trainer.py:556        checkpoint_manager.update_weights(global_steps)
+verl/checkpoint_engine/base.py:494    if self.backend == "naive": ray.get(actor_wg.update_weights(mode="naive")); return
+verl/workers/engine_workers.py:764    await self.rollout.resume(tags=["weights"])      # remap weights
+verl/workers/engine_workers.py:800    await self.rollout.resume(tags=["kv_cache"])     # remap KV  -> V_on
+verl/workers/rollout/vllm_rollout/vllm_async_server.py:790  wake_up(tags)
+  -> engine.wake_up(tags=self._get_wake_up_tags())   # :1128 returns ["kv_cache","weights"]
+  -> vllm/device_allocator/cumem.py:218 CuMemAllocator.wake_up -> create_and_map(handle)</pre>
+<p>The configured backend is <code>naive</code> (<code>rollout.checkpoint_engine.backend</code>), so
+<code>update_weights()</code> returns at <code>base.py:494</code> and the NCCL path — including its
+<code>release_kv_cache → sync → resume_kv_cache</code> sequence at <code>base.py:507–532</code> — never
+executes in this configuration.</p>
+
+<h2>6 · Is the burst transient? Can we wait it out?</h2>
+<div class="crit"><b>No. There is no transient to wait for, and no mechanism that would release the
+memory if there were.</b></div>
+<h3>6a · The occupancy is a steady state, not a burst</h3>
+<p><code>V<sub>on</sub></code> measured across four independent runs at u=0.75:
+<b>116.29, 116.81, 117.37, 118.51</b> GiB — a spread of 2.2 GiB. It is flat for the entire interval
+between <code>update_weights()</code> and the next <code>sleep_replicas()</code>. The KV pool is
+<i>allocated once</i> at engine init (<code>gpu_worker.py:605</code>, under
+<code>use_memory_pool(tag="kv_cache")</code>) and mapped whole; it does not grow or shrink with request
+load, so there is no peak to sit out.
+<span class="src">Source A.3.</span></p>
+
+<h3>6b · Nothing releases it except an explicit sleep call</h3>
+<p>The only mechanism in either codebase that returns this memory to the driver is
+<code>CuMemAllocator.sleep()</code>, which calls <code>unmap_and_release(handle)</code> for every
+allocation (<code>cumem.py:204</code>). Its call chain is:</p>
+<div class="eq">
+<code>trainer.py:311</code> <code>checkpoint_manager.sleep_replicas()</code><br>
+→ <code>verl/checkpoint_engine/base.py:448</code> <code>asyncio.gather(r.sleep() …)</code><br>
+→ <code>verl/workers/rollout/replica.py:269</code> <code>server.sleep.remote()</code><br>
+→ <code>vllm_async_server.py:818</code> <code>engine.sleep(level=1)</code><br>
+→ <code>vllm/v1/worker/gpu_worker.py:176</code> <code>allocator.sleep(offload_tags=("weights",))</code><br>
+→ <code>vllm/device_allocator/cumem.py:204</code> <code>unmap_and_release(handle)</code>
+</div>
+<p><b>Exhaustive search of the call sites</b> shows <code>sleep_replicas()</code> is invoked exactly once
+in the fit loop — <code>recipe/vespo/code/trainer.py:311</code>, immediately after generation. The
+remaining hits are tests and the fully-async trainer. And <code>cumem.py</code> contains no timer, idle
+watchdog, TTL or auto-sleep path: <code>sleep()</code> and <code>wake_up()</code> are the only state
+transitions, both explicitly called.</p>
+<div class="crit"><b>Consequence.</b> Inserting a delay before the save would change nothing —
+the engine holds 117 GiB until something calls <code>sleep()</code>. "Waiting for the burst to pass" is
+not available because the occupancy is not a burst.
+<b>The two real options are: (a) call sleep around the save, or (b) move the save into the window where
+sleep has already happened.</b></div>
+
+<h3>6c · Why (b) and not (a)</h3>
+<p>Option (a) requires waking the engine afterwards, and the wake primitive is not usable here:
+<code>wake_up_replicas()</code> has no caller anywhere in verl, and upstream's own comment at
+<code>ray_trainer.py:648</code> reads <i>"replace with wake_up method once supported"</i> immediately
+before it uses <code>update_weights()</code> to wake instead. An attempt at (a) using
+<code>sleep_replicas()</code>/<code>wake_up_replicas()</code> around the save wedged three 8-node runs:
+each save completed (399 GiB written) and the iteration never finished.</p>
+<p>Option (b) needs no new primitive. Between <code>_update_actor()</code> (<code>:517</code>) and
+<code>update_weights()</code> (<code>:556</code>) the engine is <i>already</i> asleep from
+<code>:311</code>, and the existing <code>update_weights()</code> wakes it immediately after — so the
+invariant "engine awake before the next <code>generate_sequences</code>" is preserved with no additional
+call. That is the fix.</p>
+
+<h2>7 · Can utilization be raised?</h2>
+<p>With the save moved into the asleep window, the save-time constraint becomes</p>
+<div class="eq"><span class="eqn">(6)</span>
+V<sub>off</sub> + S ≤ M &nbsp;⟹&nbsp; 4.01 + 50.38 = 54.39 ≤ 139.80 &nbsp;&nbsp;<b class="ok">independent of u</b>
+</div>
+<p>because <code>sleep()</code> unmaps the entire pool regardless of how large it was. The remaining
+constraint on <code>u</code> comes from the generation stage, where the trainer is offloaded. Measured
+save-time headroom is flat across the tested range, confirming (6):</p>
+<table>
+<tr><th class="n">u</th><th class="n">early saves</th><th class="n">OOMs</th><th class="n">min free at restore</th><th class="n">K(u) KV cache</th><th class="n">vs u=0.60</th></tr>
+<tr><td class="n">0.60 <span style="color:var(--mut)">(workaround)</span></td><td class="n">—</td><td class="n">0</td><td class="n">—</td><td class="n">51.15</td><td class="n">baseline</td></tr>
+<tr><td class="n">0.75</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.451</td><td class="n">72.12</td><td class="n">+41%</td></tr>
+<tr><td class="n">0.80</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.432</td><td class="n">79.11</td><td class="n">+55%</td></tr>
+<tr><td class="n">0.85</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.426</td><td class="n ok">86.10</td><td class="n ok">+68%</td></tr>
+<tr><td class="n bad">0.75 <span style="color:var(--mut)">unfixed control</span></td><td class="n">0</td><td class="n bad">210</td><td class="n bad">17.459</td><td class="n">72.12</td><td class="n">—</td></tr>
+</table>
+<div class="key"><b>Answer: yes.</b> <code>u = 0.85</code> ran 11 consecutive validation→save cycles with
+zero OOMs and the same ~101 GiB save headroom as 0.75, giving <b>86.1 GiB of KV against 51.2 at
+u = 0.60</b>. Resume from an early-save checkpoint was verified end to end (loaded <code>global_step_32</code>,
+trained on, wrote <code>global_step_34</code>).
+<div class="src">Source A.6.</div></div>
+<div class="note"><b>Bound on this claim.</b> 0.85 is the highest value tested. The ceiling is set by the
+generation stage — <code>V<sub>on</sub>(u) + </code>trainer-resident during generation ≤ <code>M</code> —
+which was not measured. Do not extrapolate above 0.85 without running it.</div>
+
+<h2 id="appendix">Appendix A · File map — provenance of every figure</h2>
+<p>All paths absolute. <code>$D = /mnt/public_02/lichang93/jd_b200/vespo_dev</code>.</p>
+<table>
+<tr><th>id</th><th>figures</th><th>type</th><th class="w">absolute path</th></tr>
+<tr><td>A.1</td><td class="w">6.75 GiB alloc; 139.80 total; 272.88 MiB free; 14.92 / 124.55 GiB split; full stack</td><td>ray log extract</td><td class="w"><code>$D/oom_forensics/oom_0730_vespo_pt-wx1ewnu9.log</code><br><code>$D/oom_forensics/oom_0730_vespo_pt-jbexb1fc.log</code></td></tr>
+<tr><td>A.2</td><td class="w">per-rank (alloc, free, this_proc, other_proc) census, 64 ranks × 2 runs</td><td>derived table</td><td class="w"><code>$D/oom_forensics/oom_0730_vespo_pt-wx1ewnu9_memory_census.txt</code><br><code>$D/oom_forensics/oom_0730_vespo_pt-jbexb1fc_memory_census.txt</code></td></tr>
+<tr><td>A.3</td><td class="w">V<sub>on</sub> 116.29/116.81/117.37/118.51; V<sub>off</sub> 4.01; S = 50.38 / 49.97; trainer stall 22.85</td><td>nvidia-smi sampler (2 s, in-pod)</td><td class="w"><code>$D/oom_forensics/probe_*/procmem.*.csv</code><br>distilled: <code>$D/oom_forensics/perprocess_attribution.txt</code></td></tr>
+<tr><td>A.4</td><td class="w">param_data_size=776,943,616 / 3,623,878,656; dtype bf16; free-at-restore 17.459 / 101.451; C=16.9 observed</td><td><code>[MEMPROBE]</code> lines</td><td class="w"><code>$D/logs_sco/lichang-vespo-diag2-u075-0731.r0.log</code><br><code>$D/logs_sco/lichang-vespo-fix2-u075-0731.r0.log</code></td></tr>
+<tr><td>A.5</td><td class="w">8.197 + 8.197 GiB at megatron_utils.py:667/679; 17.478 GiB active in 227 blocks</td><td>torch memory snapshot</td><td class="w"><code>$D/oom_forensics/probe_lichang-vespo-diag5-0731/oom_worker_rank*_step2.pickle</code> (15 ranks)<br>distilled: <code>$D/oom_forensics/snapshot_frame_attribution.txt</code></td></tr>
+<tr><td>A.6</td><td class="w">R(u), K(u), N=32.73 at u=.60/.70/.75/.80; "Sleep mode freed 103.83 GiB … 5.9 GiB still in use"</td><td>vLLM DEBUG log</td><td class="w"><code>$D/logs_sco/lichang-vespo-memprobe-u0{60,70,75,80}-0731.r0.log</code></td></tr>
+<tr><td>A.7</td><td class="w">early-save counts, OOM counts, min-free per utilization (0.75/0.80/0.85), resume 32→34</td><td>ray logs</td><td class="w"><code>$D/logs_sco/lichang-vespo-fix2-u075-0731.r0.log</code><br><code>$D/logs_sco/lichang-vespo-fix080-0731.r0.log</code><br><code>$D/logs_sco/lichang-vespo-fix085-0731.r0.log</code><br><code>$D/logs_sco/lichang-vespo-fixresume-0731.r0.log</code></td></tr>
+<tr><td>A.8</td><td class="w">P = 30.53e9; L=48, E=128, h=2048, m=768</td><td>model config</td><td class="w"><code>/mnt/public_02/lichang93/jd_b200/models/Qwen3-30B-A3B-Base/config.json</code></td></tr>
+<tr><td>A.9</td><td class="w">TP=2, EP=8, u, param_offload=True, backend=naive</td><td>resolved launch args</td><td class="w"><code>$D/logs_sco/lichang-vespo-paper-n8-valn32-0730.r0.log</code> (<code>ray job submit</code> line)</td></tr>
+<tr><td>A.10</td><td class="w">request_memory(), K=R−N, sleep/wake_up, unmap_and_release, kv_cache pool tag</td><td>vLLM source, exact image</td><td class="w">image <code>registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0729c</code><br><code>vllm/v1/worker/utils.py:405</code>, <code>vllm/v1/worker/gpu_worker.py:176,459,489,605</code>, <code>vllm/device_allocator/cumem.py:167,204,218</code></td></tr>
+<tr><td>A.11</td><td class="w">stage anchors 311/517/550/556/675/721; save frames 717/439/630/641</td><td>verl source</td><td class="w"><code>$D/VESPO/recipe/vespo/code/trainer.py</code><br><code>$D/VESPO/verl/workers/engine_workers.py</code><br><code>$D/VESPO/verl/workers/engine/megatron/transformer_impl.py</code><br><code>$D/VESPO/verl/utils/megatron_utils.py</code></td></tr>
+</table>
+<p class="src">Code, configs, tools and evidence are committed on branch
+<code>vespo/oom-forensics-0731</code> under <code>$D/VESPO/recipe/vespo/oom_forensics/</code>.
+Raw snapshots (837 MB) and sampler CSVs (28 MB) remain on PFS at the paths above.</p>
+</div>

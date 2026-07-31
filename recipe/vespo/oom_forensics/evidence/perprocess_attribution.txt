@@ -1,0 +1,17 @@
+per-process GPU memory from in-pod `nvidia-smi --query-compute-apps` (2 s sampler)
+
+run                                         samples  peak total     vLLM  trainer   at max-trainer (total/vLLM/trainer)
+diag-u075-0731                                 7989      139.64   118.50    21.13    53.88 /  4.01 /  49.87
+diag2-u075-0731                                5304      139.66   116.81    22.85    53.98 /  4.01 /  49.97
+diag3-0731                                     5120      138.82   117.37    21.46    53.98 /  4.01 /  49.97
+diag4-0731                                     4887      139.30     0.00    21.44    54.27 /  4.53 /  49.74
+diag5-0731                                     5072      139.62   117.61    22.01    50.20 /  4.01 /  46.19
+fix-u075-0731                                  9171      122.20   117.13     5.06    53.52 /  4.01 /  49.51
+fix080-0731                                   48343      130.88   125.88     5.00    54.40 /  4.01 /  50.39
+fix085-0731                                   49764      138.19   133.09     5.10    54.40 /  4.01 /  50.39
+fix2-u075-0731                                48926      124.97   119.78     5.19    54.39 /  4.01 /  50.38
+fixresume-0731                                34059      123.41   118.37     5.04    54.42 /  4.01 /  50.41
+
+KEY: unfixed runs peak at ~139.7 GiB (vLLM ~117 + trainer ~22, trainer killed partway
+through a save needing 50.4) on a 139.80 GiB card. Fixed runs never overlap: the trainer's
+50.4 GiB peak coincides with vLLM asleep at ~4.0 GiB.

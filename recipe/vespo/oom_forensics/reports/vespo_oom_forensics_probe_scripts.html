@@ -1,0 +1,285 @@
+<title>VESPO OOM — probe scripts &amp; debug procedure</title>
+<style>
+:root{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}}
+:root[data-theme=dark]{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}
+:root[data-theme=light]{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:40px 22px 90px}
+h1{font-size:25px;margin:0 0 6px;letter-spacing:-.02em}h2{font-size:19px;margin:42px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line)}
+h3{font-size:15px;margin:24px 0 8px;color:var(--acc)}
+.sub{color:var(--mut);font-size:13.5px;margin-bottom:24px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:7px;padding:12px;overflow-x:auto;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:9px 0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:12.5px ui-monospace,Menlo,monospace}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px;display:block;overflow-x:auto}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:top}
+th{font-weight:600;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+td.w{white-space:normal;min-width:280px}
+.ok{color:var(--acc);font-weight:600}.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn);font-weight:600}
+.key{border-left:3px solid var(--acc);padding-left:14px;margin:14px 0}
+.corr{border-left:3px solid var(--bad);padding-left:14px;margin:14px 0}
+.note{border-left:3px solid var(--warn);padding-left:14px;margin:14px 0}
+ol li,ul li{margin:6px 0}
+.n{font-variant-numeric:tabular-nums}
+</style>
+<div class="wrap">
+<h1>VESPO OOM — probe instrumentation &amp; debug procedure</h1>
+<div class="sub">Companion to <code>vespo_oom_forensics.html</code>. Every file, source modification, and
+one-time command used to take this bug from "it OOMs sometimes" to a measured, reproduced mechanism.
+Generated 2026-07-31.</div>
+
+<div class="key"><b>Why this document exists.</b> The bug was diagnosed wrong five times before it was
+diagnosed right. Every wrong answer looked plausible from the logs alone. What finally settled it was
+instrumentation that measured the one thing no existing tool reported — memory held by vLLM
+<i>outside</i> torch's allocator. If this class of bug recurs, start from section 2 rather than the logs.</div>
+
+<h2>1 · The debug procedure that worked</h2>
+<ol>
+<li><b>Extract the complete stack, untruncated, to a file.</b> Not the last line, not a 190-char excerpt.
+The first four wrong diagnoses all came from reasoning off a symptom string. → <code>tools/extract_oom.py</code></li>
+<li><b>Compute the failing allocation from first principles</b> (model config + parallelism) and check it
+against the log's "Tried to allocate N GiB". A 4-decimal match proves you are looking at the right object:
+6.7500 GiB computed = 6.75 GiB logged = the MoE expert parameter buffer.</li>
+<li><b>Read the allocating code</b> to find out what else is allocated alongside it.
+<code>load_megatron_model_to_gpu(load_grad=True)</code> restores <i>four</i> buffers, not one — grad then
+param, dense then expert. The failing 6.75 GiB is the last of 16.35 GiB.</li>
+<li><b>Diff the two failing runs frame by frame</b> before assuming one cause. Ours differed by 3 lines,
+all cosmetic → same root cause, so they could be pooled as evidence.</li>
+<li><b>Read the library's own accounting code out of the running image</b>, don't infer its semantics.
+<code>docker cp</code> from the exact image tag; <code>request_memory()</code> gave the exact formula.</li>
+<li><b>Instrument the allocation site</b> to turn every computed number into a measured one
+(<code>VESPO_MEM_PROBE</code>).</li>
+<li><b>Instrument the OTHER process.</b> The trainer can only see device totals; it cannot attribute them.
+This is the step that solved it (<code>VESPO_VLLM_MEM_PROBE</code>).</li>
+<li><b>Ablate one variable at a time on a small rig.</b> Per-GPU memory depends on TP/EP, not node count,
+so 2-node trials reproduce the 8-node per-GPU budget at a quarter of the cost.</li>
+<li><b>Write the prediction down before the trial runs</b>, including what result would falsify it.</li>
+</ol>
+<div class="corr"><b>Two traps that cost real time.</b>
+(a) Ray duplicates log lines (<code>[repeated 32x across cluster]</code>), so <code>grep -c</code> inflates
+counts badly — 10 "saves" were really 2. Judge progress by tqdm or by <i>distinct</i> values, never by a
+raw count. (b) <code>device_used = total - free</code> counts <i>every</i> process on the card; attributing
+it all to vLLM produced a phantom "+7.68 GiB of vLLM growth" that was really the trainer's own memory.
+vLLM's own footprint is <code>torch_alloc + outside_torch</code>.</div>
+
+<h2>2 · Source modifications (both env-gated, inert by default)</h2>
+<h3>2a · Trainer side — <code>verl/utils/megatron_utils.py</code></h3>
+<p>Prints every buffer's <code>param_data_size</code>/<code>grad_data_size</code>/dtype and the
+free/total/allocated/reserved memory before and after each resize. Turns the computed restore sequence
+into four measured deltas. Enable with <code>VESPO_MEM_PROBE=1</code>.</p>
+<pre>diff --git a/verl/utils/megatron_utils.py b/verl/utils/megatron_utils.py
+index e6f2077e..180c49f3 100644
+--- a/verl/utils/megatron_utils.py
++++ b/verl/utils/megatron_utils.py
+@@ -620,11 +620,36 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
+         load_grad: Whether to load gradients.
+         load_frozen_params: Whether to load frozen parameters.
+     &quot;&quot;&quot;
++    # ---- VESPO memory probe (opt-in: VESPO_MEM_PROBE=1). Prints the exact size of every
++    # buffer restored here and the free/total GPU memory before each resize, so the
++    # checkpoint-save OOM can be reconciled against a computed budget instead of inferred.
++    # Byte-identical behaviour when the env var is unset.
++    _probe = os.environ.get(&quot;VESPO_MEM_PROBE&quot;) == &quot;1&quot;
++    if _probe:
++        import torch.distributed as _dist
++        _rank = _dist.get_rank() if _dist.is_initialized() else 0
++        def _mem(tag, extra=&quot;&quot;):
++            free, total = get_torch_device().mem_get_info()
++            G = 1024 ** 3
++            print(f&quot;[MEMPROBE] rank={_rank} {tag} free={free/G:.3f}GiB total={total/G:.3f}GiB &quot;
++                  f&quot;used={(total-free)/G:.3f}GiB torch_alloc={get_torch_device().memory_allocated()/G:.3f}GiB &quot;
++                  f&quot;torch_resv={get_torch_device().memory_reserved()/G:.3f}GiB {extra}&quot;, flush=True)
++        _mem(&quot;ENTER_load_megatron_model_to_gpu&quot;)
++
+     for model_chunk in models:
+         if isinstance(model_chunk, DDP):
+             model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
+-            for buffers in model_chunk_all_buffers:
+-                for buffer in buffers:
++            for _bidx, buffers in enumerate(model_chunk_all_buffers):
++                _kind = &quot;dense&quot; if _bidx == 0 else &quot;expert&quot;
++                for _i, buffer in enumerate(buffers):
++                    if _probe:
++                        G = 1024 ** 3
++                        _ps = getattr(buffer, &quot;param_data_size&quot;, 0)
++                        _gs = getattr(buffer, &quot;grad_data_size&quot;, 0)
++                        _es = buffer.param_data.element_size() if hasattr(buffer, &quot;param_data&quot;) else 0
++                        _mem(f&quot;BUFFER[{_kind}#{_i}]&quot;,
++                             f&quot;param_data_size={_ps} ({_ps*_es/G:.4f}GiB @ {_es}B/elt) &quot;
++                             f&quot;grad_data_size={_gs} dtype={getattr(buffer,&#x27;param_data&#x27;,None) is not None and buffer.param_data.dtype}&quot;)
+                     # sometimes, we don&#x27;t want to load grad for pure inference
+                     if load_grad and hasattr(buffer, &quot;grad_data_size&quot;):
+                         current_storage_size = buffer.grad_data.storage().size()
+@@ -637,10 +662,14 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
+                             # zero in-place with current storage.
+                             buffer.grad_data.zero_()
+ 
++                    if _probe:
++                        _mem(f&quot;  after_grad_resize[{_kind}#{_i}]&quot;)
+                     if buffer.param_data.storage().size() == 0:
+                         buffer.param_data.storage().resize_(buffer.param_data_size)
+                         # copy data from cpu to cuda
+                         buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
++                    if _probe:
++                        _mem(f&quot;  after_param_resize[{_kind}#{_i}]&quot;)
+ 
+             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
+             if load_frozen_params:
+</pre>
+
+<h3>2b · vLLM side — <code>verl/workers/rollout/vllm_rollout/utils.py</code></h3>
+<p><b>The decisive probe.</b> Runs inside every vLLM worker via <code>vLLMColocateWorkerExtension.__new__</code>
+and reports <code>outside_torch = device_used - torch_reserved</code> — memory the process holds that
+torch does not account for. Under <code>enable_sleep_mode</code> the KV pool is cuMem-allocated, so this is
+the only way to see it. Enable with <code>VESPO_VLLM_MEM_PROBE=1</code> (interval
+<code>VESPO_VLLM_MEM_PROBE_SEC</code>, default 15). <code>VESPO_VLLM_MEM_SNAPSHOT=1</code> additionally
+records per-allocation stacks for the torch-visible portion.</p>
+<pre>diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 07718802..0599e624 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -160,6 +160,50 @@ class vLLMColocateWorkerExtension:
+     def __new__(cls, **kwargs):
+         set_death_signal()
+ 
++        # ---- VESPO vLLM-side memory probe (opt-in: VESPO_VLLM_MEM_PROBE=1) --------------
++        # Measures what the vLLM process ACTUALLY holds, from inside that process. The
++        # trainer-side probe can only see device totals via mem_get_info(); it cannot
++        # attribute the remainder. This matters because vLLM runs with enable_sleep_mode,
++        # whose CuMemAllocator allocates the KV pool through cuMem* APIs that are NOT
++        # counted by torch.cuda.memory_reserved(). If reserved() &lt;&lt; the device usage
++        # attributable to vLLM, that gap IS the cuMem pool -- which is the leading
++        # candidate for the ~19.8 GiB unaccounted in the production OOM census.
++        if os.environ.get(&quot;VESPO_VLLM_MEM_PROBE&quot;) == &quot;1&quot;:
++            import threading, time as _time
++            import torch as _torch
++
++            def _report():
++                G = 1024 ** 3
++                dev = _torch.cuda.current_device()
++                n = 0
++                while True:
++                    try:
++                        free, total = _torch.cuda.mem_get_info(dev)
++                        alloc = _torch.cuda.memory_allocated(dev)
++                        resv = _torch.cuda.memory_reserved(dev)
++                        # device_used counts every process on the card; vllm_untracked is
++                        # what this process holds outside torch&#x27;s allocator (cuMem KV pool,
++                        # CUDA context, NCCL buffers, graph pools).
++                        print(f&quot;[VLLMMEM] dev={dev} n={n} device_used={(total-free)/G:.3f}GiB &quot;
++                              f&quot;free={free/G:.3f}GiB total={total/G:.3f}GiB &quot;
++                              f&quot;torch_alloc={alloc/G:.3f}GiB torch_resv={resv/G:.3f}GiB &quot;
++                              f&quot;outside_torch={((total-free)-resv)/G:.3f}GiB&quot;, flush=True)
++                    except Exception as _e:  # never let observability kill a rollout worker
++                        print(f&quot;[VLLMMEM] probe error: {_e}&quot;, flush=True)
++                    n += 1
++                    _time.sleep(float(os.environ.get(&quot;VESPO_VLLM_MEM_PROBE_SEC&quot;, &quot;15&quot;)))
++
++            threading.Thread(target=_report, daemon=True, name=&quot;vespo-vllm-mem-probe&quot;).start()
++
++            if os.environ.get(&quot;VESPO_VLLM_MEM_SNAPSHOT&quot;) == &quot;1&quot;:
++                # per-allocation stacks -&gt; attributes every byte torch knows about
++                try:
++                    _torch.cuda.memory._record_memory_history(max_entries=200000)
++                    print(&quot;[VLLMMEM] recording allocation history&quot;, flush=True)
++                except Exception as _e:
++                    print(f&quot;[VLLMMEM] could not record history: {_e}&quot;, flush=True)
++        # ---------------------------------------------------------------------------------
++
+         if os.environ.get(&quot;VERL_FULL_DETERMINISM&quot;, &quot;0&quot;) == &quot;1&quot;:
+             from verl.workers.engine.utils import enable_full_determinism
+ 
+</pre>
+
+<h2>3 · Files created</h2>
+<table>
+<tr><th>path</th><th class="w">purpose</th></tr>
+<tr><td><code>oom_forensics/oom_0730_vespo_pt-wx1ewnu9.log</code></td><td class="w">Full untruncated OOM extract, run 1 (14,938 lines, 710 occurrences)</td></tr>
+<tr><td><code>oom_forensics/oom_0730_vespo_pt-jbexb1fc.log</code></td><td class="w">Same, run 2 (10,658 lines, 422 occurrences)</td></tr>
+<tr><td><code>oom_forensics/*_memory_census.txt</code></td><td class="w">Every distinct (alloc, free, this_proc, other_proc) tuple, 64 ranks per run</td></tr>
+<tr><td><code>oom_forensics/tools/extract_oom.py</code></td><td class="w">Builds the two above from raw logs; strips ANSI only</td></tr>
+<tr><td><code>oom_forensics/tools/vllm_growth.sh</code></td><td class="w">vLLM's OWN footprint curve (torch + cuMem) by probe tick</td></tr>
+<tr><td><code>oom_forensics/tools/cmp_resume.py</code></td><td class="w">Resume-vs-scratch validation comparison at matched steps</td></tr>
+<tr><td><code>oom_forensics/tools/probe_*.patch</code></td><td class="w">The two source modifications as applyable patches</td></tr>
+<tr><td><code>recipe/vespo/run/sync/vespo_memprobe_N_2.sh</code></td><td class="w">2-node trial rig. Knobs: <code>GPU_MEM_UTIL</code>, <code>MAX_RESP_LEN</code>, <code>BATCH_SIZE</code>, <code>VAL_FULL</code>, <code>TOTAL_TRAINING_STEPS</code></td></tr>
+<tr><td><code>k8s/vespo_memprobe_*.conf</code></td><td class="w">10 trial configs (util sweep, long-context, cycles, concurrency, repro, valburst)</td></tr>
+<tr><td><code>k8s/ray_bootstrap_follow_v3.sh</code></td><td class="w">Bootstrap with the lowercase-status fix (see §5)</td></tr>
+</table>
+
+<h3>tools/vllm_growth.sh</h3>
+<pre>#!/usr/bin/env bash
+# vLLM&#x27;s OWN footprint = torch_alloc + outside_torch  (device_used also counts the trainer)
+L=/mnt/public_02/lichang93/jd_b200/vespo_dev/logs_sco
+f=&quot;$L/$1.r0.log&quot;; [ -e &quot;$f&quot; ] || { echo &quot;FATAL missing $f&quot;; exit 1; }
+strings &quot;$f&quot; | grep -ao &quot;\[VLLMMEM\] dev=0 n=[0-9]* device_used=[0-9.]*GiB.*outside_torch=[0-9.]*GiB&quot; \
+ | sed -E &#x27;s/.*n=([0-9]+) device_used=([0-9.]+)GiB.*torch_alloc=([0-9.]+)GiB.*outside_torch=([0-9.]+)GiB/\1 \2 \3 \4/&#x27; \
+ | sort -un -k1,1 \
+ | awk &#x27;$3&gt;1{own=$3+$4; if(first==0){first=own} printf &quot;n=%-4s vllm_own=%8.3f  torch=%8.3f  cuMem=%7.3f  growth=%+6.3f\n&quot;,$1,own,$3,$4,own-first}&#x27;
+</pre>
+
+<h2>4 · One-time snippets worth keeping</h2>
+<h3>Read a library's source out of the exact running image</h3>
+<p>Avoids guessing at semantics. This is how <code>request_memory()</code> and the
+<code>release_kv_cache</code> stub were found.</p>
+<pre>cid=$(docker create registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0729c)
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu_worker.py  ./
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/utils.py       ./
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/envs.py                  ./
+docker rm "$cid"</pre>
+
+<h3>Exact per-GPU buffer arithmetic (Qwen3-30B-A3B, TP=2, EP=8)</h3>
+<pre>h, L, E, Emid, TP, EP = 2048, 48, 128, 768, 2, 8
+expert = L * (E//EP) * 3 * (h*Emid)          # 3,623,878,656 params
+print(expert*2/1024**3)                      # 6.7500 GiB  == the failing allocation</pre>
+
+<h3>Normalised stack diff between two failing runs</h3>
+<pre>diff &lt;(grep -oE 'File "[^"]+", line [0-9]+, in [a-z_]+' A.log) \
+     &lt;(grep -oE 'File "[^"]+", line [0-9]+, in [a-z_]+' B.log)</pre>
+
+<h3>Probe env vars must travel in runtime_env, not the launching shell</h3>
+<p>The probes execute inside ray worker processes. Setting them in the submitting shell does nothing.</p>
+<pre>set_env_var "${TEMP_RUNTIME_ENV}" "VESPO_MEM_PROBE"      "1"
+set_env_var "${TEMP_RUNTIME_ENV}" "VESPO_VLLM_MEM_PROBE" "1"
+set_env_var "${TEMP_RUNTIME_ENV}" "VLLM_LOGGING_LEVEL"   "DEBUG"   # Requested/Available KV cache lines</pre>
+
+<h3>Absolute paths + existence assert in every ad-hoc check</h3>
+<p><code>stat ... || echo 0</code> on a wrong path reports a healthy job as dead. The shell cwd drifts into
+<code>VESPO/</code>.</p>
+<pre>L=/mnt/public_02/lichang93/jd_b200/vespo_dev/logs_sco
+f="$L/&lt;job&gt;.r0.log"; [ -e "$f" ] || { echo "FATAL: missing $f"; exit 1; }</pre>
+
+<h2>5 · Probes that did NOT work (and why)</h2>
+<table>
+<tr><th>approach</th><th class="w">outcome</th></tr>
+<tr><td><code>nvidia-smi --query-compute-apps</code></td><td class="w"><b class="bad">Useless in this container.</b> Returns zero rows (PID namespace hides GPU processes) and <code>memory.used</code> reads 0. Replaced by the in-process probe, which is strictly better anyway — no namespace issue and sampled at the exact instant of interest.</td></tr>
+<tr><td><code>torch.cuda.memory_*</code> in the trainer</td><td class="w">Correct but blind to the cause: it cannot attribute the other process's memory, and the growth is outside torch entirely.</td></tr>
+<tr><td>Nsight / torch profiler</td><td class="w">Not used. The question was "how many bytes does this process hold, under which allocator" — a counter question, not a timeline question. nsys would have needed a profiling wrapper across 16 GPUs to answer something two <code>print</code> statements answered.</td></tr>
+<tr><td><code>free_cache_engine=True</code></td><td class="w">Already defaults <code>True</code> and was <code>True</code> in the failing run.</td></tr>
+<tr><td><code>release_kv_cache_replicas()</code></td><td class="w">Empty stub — <code>vllm_async_server.py:835</code>, docstring + guard + <code>#&nbsp;TODO: support true release of kv_cache</code>, no body. Prints <code>kv released in 0.0s</code> and frees nothing.</td></tr>
+<tr><td><code>sleep_replicas()</code>/<code>wake_up_replicas()</code></td><td class="w">Wedged three runs. Nothing in the fit loop calls <code>wake_up()</code>; <code>update_weights()</code> restores the engine via release_kv_cache → weight sync → resume_kv_cache.</td></tr>
+</table>
+
+<h2>6 · Incidental bug found: bootstrap mis-reports success as FAILED</h2>
+<p><code>ray job status</code> prints lowercase (<code>Job 'raysubmit_x' succeeded</code>) but
+<code>ray_bootstrap_follow.sh</code> v2 grepped case-sensitively for uppercase. Every <b>successful</b> run
+fell through to the "unparseable" branch, burned 10 retries, and was force-reported FAILED → <code>exit 1</code>
+→ sco tore the pods down. Fixed in <code>k8s/ray_bootstrap_follow_v3.sh</code>:</p>
+<pre>STATUS=$(printf '%s' "$RAW" | grep -oiE "SUCCEEDED|FAILED|STOPPED|RUNNING|PENDING" | tail -n 1 \
+         | tr '[:lower:]' '[:upper:]')</pre>
+<div class="note"><b>Not yet deployed to the running production jobs</b>, which are still on v2. They will be
+reported FAILED on successful completion at update 1504. Checkpoints and wandb data survive. Editing v2 in
+place is unsafe — bash reads scripts incrementally and those jobs are executing that file.</div>
+
+<h2>7 · Reproducing the bug from scratch</h2>
+<pre># 1. apply the probes (or `git apply oom_forensics/tools/probe_*.patch`)
+# 2. trial rig, 2 nodes, production's per-engine load and validation burst:
+ENV_VARS: GPU_MEM_UTIL=0.75  BATCH_SIZE=512  VAL_FULL=1
+          TOTAL_TRAINING_STEPS=12  TEST_FREQ=4  SAVE_FREQ=4
+          VESPO_MEM_PROBE=1  VESPO_VLLM_MEM_PROBE=1
+bash submit.sh k8s/vespo_memprobe_valburst_u075.conf --submit
+# 3. watch:  bash oom_forensics/tools/vllm_growth.sh &lt;job-log-basename&gt;
+#    expect: baseline ~110 GiB -> spike ~126-128 GiB during validation -> save OOMs</pre>
+<p>Controls that must stay clean, or the mechanism is wrong:
+<code>BATCH_SIZE=64</code> (low concurrency) never fails even over 24 cycles;
+<code>VAL_FULL=0</code> (960-generation burst) never fails even over 30 cycles.</p>
+</div>

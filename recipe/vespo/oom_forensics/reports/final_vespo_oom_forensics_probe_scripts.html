@@ -1,0 +1,367 @@
+<title>VESPO OOM — final probe scripts, capture recipe &amp; debug procedure</title>
+<style>
+:root{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}}
+:root[data-theme=dark]{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}
+:root[data-theme=light]{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:40px 22px 90px}
+h1{font-size:25px;margin:0 0 6px;letter-spacing:-.02em}
+h2{font-size:19px;margin:44px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line)}
+h3{font-size:15px;margin:24px 0 8px;color:var(--acc)}
+.sub{color:var(--mut);font-size:13.5px;margin-bottom:24px}
+pre{background:var(--code);border:1px solid var(--line);border-radius:7px;padding:12px;overflow-x:auto;font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:9px 0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:12.5px ui-monospace,Menlo,monospace}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px;display:block;overflow-x:auto}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:top}
+th{font-weight:600;color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+td.w{white-space:normal;min-width:300px}
+.ok{color:var(--acc);font-weight:600}.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn);font-weight:600}
+.key{border-left:3px solid var(--acc);padding-left:14px;margin:14px 0}
+.corr{border-left:3px solid var(--bad);padding-left:14px;margin:14px 0}
+.note{border-left:3px solid var(--warn);padding-left:14px;margin:14px 0}
+.big{background:var(--card);border:2px solid var(--acc);border-radius:9px;padding:16px 18px;margin:16px 0}
+.n{font-variant-numeric:tabular-nums}
+ol li,ul li{margin:6px 0}
+</style>
+<div class="wrap">
+<h1>VESPO OOM — final probe scripts, capture recipe &amp; debug procedure</h1>
+<div class="sub">Everything used to take this bug from "it OOMs sometimes" to a measured, reproduced,
+fixed defect. Committed on branch <code>vespo/oom-forensics-0731</code> under
+<code>recipe/vespo/oom_forensics/</code>. Generated 2026-07-31.</div>
+
+<div class="big">
+<h3 style="margin-top:0">The answer, in one block</h3>
+<pre>vLLM awake @ util 0.75   116.81 GiB   (two VLLM::Worker_TP* processes per GPU, summed)
+trainer to finish a save  50.38 GiB   (buffer restores are only 16.4 of this)
+                        ──────────
+                         167.19 GiB   vs a 139.80 GiB card  →  SHORT BY 27.4 GiB</pre>
+<p style="margin-bottom:0">The two phases <b>cannot coexist</b>. It is not a headroom problem, so
+<code>gpu_memory_utilization=0.60</code> only delays the collision. The fix
+(<code>VESPO_SAVE_BEFORE_WEIGHT_SYNC=1</code>) moves the save into the window where the rollout engine is
+already asleep (4.01 GiB) → 54.4 GiB total, under 40% of the card. Validated 0 OOMs at util
+<b>0.75 / 0.80 / 0.85</b> against a 210-OOM control.</p>
+</div>
+
+<h2>1 · THE SNAPSHOT CAPTURE — the final, correct recipe</h2>
+<div class="corr"><b>Three attempts failed before this worked. Read this section before writing any
+torch-memory-snapshot hook in verl.</b></div>
+<table>
+<tr><th>#</th><th class="w">what I did</th><th class="w">why it failed</th></tr>
+<tr><td>1</td><td class="w">Wrapped only <code>buffer.param_data.storage().resize_()</code> in <code>megatron_utils.py</code></td><td class="w">The OOM lands on a <b>594 MiB</b> allocation later, during checkpoint <i>serialization</i> — not on the 6.75 GiB expert resize. The handler never fired.</td></tr>
+<tr><td>2</td><td class="w">Broadened the hook, wrote to <code>$VESPO_SNAPSHOT_DIR</code></td><td class="w"><code>PROBE_DIR</code> was assigned <i>after</i> the <code>set_env_var</code> line that used it, so the var expanded to <b>empty</b> and the file went to container-root <code>/oom_driver_step2.pickle</code> — ephemeral, lost with the pod.</td></tr>
+<tr><td>3</td><td class="w">Fixed the path; hook in <code>recipe/vespo/code/trainer.py</code></td><td class="w">That file runs in the <b>driver</b> (<code>TaskRunner</code>), which holds no model memory. The dump was 517 bytes with <code>segments: 0</code>.</td></tr>
+<tr><td class="ok">4</td><td class="w"><b>Hook in <code>verl/workers/engine/megatron/transformer_impl.py:save_checkpoint</code></b></td><td class="w"><b class="ok">Works.</b> Runs inside <code>WorkerDict</code> — where the model and optimizer live — and wraps <b>both</b> the reload and the checkpoint write. Produced 15 snapshots, ~58 MB each, <code>segments</code> 13–20.</td></tr>
+</table>
+
+<h3>The working hook (verbatim)</h3>
+<pre>diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 92569825..7c15ae04 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -625,12 +625,37 @@ class MegatronEngine(BaseEngine):
+             global_step: Integer training step number for naming.
+             max_ckpt_to_keep: Maximum number of recent checkpoints to retain.
+         &quot;&quot;&quot;
+-        origin_module_device = get_megatron_module_device(self.module)
+-        if self._is_offload_param or origin_module_device == &quot;cpu&quot;:
+-            load_megatron_model_to_gpu(self.module, load_grad=True)
+-        self.checkpoint_mananager.save_checkpoint(
+-            local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
+-        )
++        # VESPO_MEM_SNAPSHOT=1: capture a torch memory snapshot in the WORKER process on any
++        # failure in the save path. This runs inside WorkerDict, which is where the model and
++        # optimizer actually live -- a hook in the driver (TaskRunner) records an empty
++        # allocator (segments: 0), which is what a previous attempt produced. Covers BOTH the
++        # param/grad reload and the checkpoint write, since the observed OOM lands on a 594 MiB
++        # allocation during serialization, not on the 6.75 GiB expert-buffer resize.
++        _vsnap = os.environ.get(&quot;VESPO_MEM_SNAPSHOT&quot;) == &quot;1&quot;
++        if _vsnap:
++            try:
++                torch.cuda.memory._record_memory_history(max_entries=200000)
++            except Exception as _e:
++                print(f&quot;[VESPO-WSNAP] record_memory_history failed: {_e}&quot;, flush=True)
++        try:
++            origin_module_device = get_megatron_module_device(self.module)
++            if self._is_offload_param or origin_module_device == &quot;cpu&quot;:
++                load_megatron_model_to_gpu(self.module, load_grad=True)
++            self.checkpoint_mananager.save_checkpoint(
++                local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
++            )
++        except Exception:
++            if _vsnap:
++                try:
++                    import torch.distributed as _d
++                    _r = _d.get_rank() if _d.is_initialized() else 0
++                    _p = f&quot;{os.environ.get(&#x27;VESPO_SNAPSHOT_DIR&#x27;, &#x27;/tmp&#x27;)}/oom_worker_rank{_r}_step{global_step}.pickle&quot;
++                    torch.cuda.memory._dump_snapshot(_p)
++                    print(f&quot;[VESPO-WSNAP] worker snapshot -&gt; {_p} &quot;
++                          f&quot;(open at https://pytorch.org/memory_viz)&quot;, flush=True)
++                except Exception as _e:
++                    print(f&quot;[VESPO-WSNAP] worker snapshot failed: {_e}&quot;, flush=True)
++            raise
+         torch.distributed.barrier()
+         if self._is_offload_param:
+             offload_megatron_model_to_cpu(self.module)
+</pre>
+
+<h3>Enabling it</h3>
+<pre># in the run script, BEFORE the set_env_var that references it:
+PROBE_DIR="${PROBE_DIR:-/mnt/public_02/.../oom_forensics/probe_${TRIAL_ID:-local}}"
+mkdir -p "$PROBE_DIR"
+set_env_var "${TEMP_RUNTIME_ENV}" "VESPO_SNAPSHOT_DIR" "${PROBE_DIR}"
+set_env_var "${TEMP_RUNTIME_ENV}" "VESPO_MEM_SNAPSHOT"  "1"
+# probes run inside ray workers -- exporting in the submitting shell does NOTHING.</pre>
+
+<h3>Verifying the capture is real</h3>
+<div class="note">A file existing is <b>not</b> success — attempt 3 produced a valid pickle with zero
+content. Always check <code>segments &gt; 0</code>.</div>
+<pre>python3 -c "
+import pickle,glob
+for p in sorted(glob.glob('probe_*/oom_worker_rank*.pickle')):
+    d=pickle.load(open(p,'rb')); segs=d['segments']
+    res=sum(s['total_size'] for s in segs)
+    act=sum(b['size'] for s in segs for b in s.get('blocks',[]) if b.get('state')=='active_allocated')
+    print(p, 'segments=',len(segs), 'reserved=%.3f GiB'%(res/1024**3), 'active=%.3f GiB'%(act/1024**3))
+"</pre>
+
+<h3>What it produced</h3>
+<table>
+<tr><th class="n">GiB</th><th class="n">blocks</th><th>allocating frame</th></tr>
+<tr><td class="n bad">8.197</td><td class="n">2</td><td><code>megatron_utils.py:667 load_megatron_model_to_gpu</code> — grad_data</td></tr>
+<tr><td class="n bad">8.197</td><td class="n">2</td><td><code>megatron_utils.py:679 load_megatron_model_to_gpu</code> — param_data</td></tr>
+<tr><td class="n">0.580</td><td class="n">2</td><td><code>param_mapping.py:626 gather_from_tp_ranks</code></td></tr>
+<tr><td class="n">0.237</td><td class="n">48</td><td><code>moe_utils.py:378 permute</code></td></tr>
+<tr><td class="n">17.478</td><td class="n">227</td><td><b>total active</b></td></tr>
+</table>
+<div class="key"><b>The snapshot reproduces the config-derived arithmetic exactly.</b>
+Each 8.197 GiB half = dense <b>1.4472</b> + expert <b>6.7500</b> GiB, and the expert figure comes from
+<code>48 layers × (128/8 experts) × 3 matrices × (2048×768) × 2 B = 6.7500 GiB</code> — computed from
+<code>config.json</code> at the very start of the investigation, confirmed to three decimals at the end by
+an independent measurement path. Open any pickle at
+<a href="https://pytorch.org/memory_viz">pytorch.org/memory_viz</a>.</div>
+
+<h2>2 · All source modifications (every probe is env-gated and inert by default)</h2>
+<table>
+<tr><th>file</th><th>env gate</th><th class="w">what it does</th></tr>
+<tr><td><code>verl/workers/engine/megatron/transformer_impl.py</code></td><td><code>VESPO_MEM_SNAPSHOT=1</code></td><td class="w"><b>The working snapshot hook</b> (§1). Worker-side, wraps reload + checkpoint write.</td></tr>
+<tr><td><code>verl/utils/megatron_utils.py</code></td><td><code>VESPO_MEM_PROBE=1</code></td><td class="w">Prints every buffer's <code>param_data_size</code>/<code>grad_data_size</code>/dtype and free/total/alloc/reserved before &amp; after each resize. Turns the computed restore sequence into measured deltas.</td></tr>
+<tr><td><code>verl/workers/rollout/vllm_rollout/utils.py</code></td><td><code>VESPO_VLLM_MEM_PROBE=1</code></td><td class="w">Runs inside every vLLM worker via <code>vLLMColocateWorkerExtension.__new__</code>; reports per-PID NVML plus torch alloc/reserved. Needed because the trainer cannot attribute another process's memory.</td></tr>
+<tr><td><code>recipe/vespo/code/trainer.py</code></td><td><code>VESPO_SAVE_BEFORE_WEIGHT_SYNC=1</code></td><td class="w"><b>The fix.</b> Moves <code>_save_checkpoint()</code> between <code>_update_actor()</code> and <code>update_weights()</code>.</td></tr>
+<tr><td><code>recipe/vespo/run/sync/vespo_memprobe_N_2.sh</code></td><td>—</td><td class="w">2-node trial rig. Knobs: <code>GPU_MEM_UTIL</code>, <code>MAX_RESP_LEN</code>, <code>BATCH_SIZE</code>, <code>VAL_FULL</code>, <code>TOTAL_TRAINING_STEPS</code>, <code>EXP_SUFFIX</code>.</td></tr>
+<tr><td><code>k8s/ray_bootstrap_follow_v3.sh</code></td><td>—</td><td class="w">Fixes a bug that made every <b>successful</b> run report FAILED (see §5).</td></tr>
+</table>
+
+<h3>The fix, verbatim</h3>
+<pre>diff --git a/recipe/vespo/code/trainer.py b/recipe/vespo/code/trainer.py
+index e7729a39..05a81a14 100644
+--- a/recipe/vespo/code/trainer.py
++++ b/recipe/vespo/code/trainer.py
+@@ -516,6 +516,41 @@ class ISReshapeTrainer(RayPPOTrainer):
+                         with marked_timer(&quot;update_actor&quot;, timing_raw, color=&quot;red&quot;):
+                             actor_output = self._update_actor(batch)
+ 
++                        # ---- EARLY CHECKPOINT SAVE (opt-in: VESPO_SAVE_BEFORE_WEIGHT_SYNC=1) ----
++                        # WHY HERE: this is the only point in the iteration where the rollout
++                        # engine is asleep AND the Megatron params are already resident on GPU.
++                        #   line ~311  sleep_replicas() after generate_sequences -&gt; vLLM ~6 GiB
++                        #              (vLLM&#x27;s own log: &quot;Sleep mode freed 103.83 GiB ... 5.9 GiB
++                        #               still in use&quot;), so ~134 GiB is free here.
++                        #   line ~517  _update_actor() just ran, so buffer.param_data is non-empty
++                        #              and load_megatron_model_to_gpu() short-circuits on
++                        #              `if buffer.param_data.storage().size() == 0` -- the 16.9 GiB
++                        #              CPU-&gt;GPU restore does not happen at all.
++                        #   line ~520  update_weights() below wakes the engine immediately after,
++                        #              so the &quot;awake before the next generate_sequences&quot; invariant
++                        #              is preserved with no new sleep/wake call. (An earlier attempt
++                        #              that slept around the LATE save broke exactly that invariant.)
++                        # The default (late) save at ~line 655 runs with vLLM awake (~104 GiB
++                        # torch-reserved) and must reload 16.9 GiB, which is the OOM.
++                        if os.environ.get(&quot;VESPO_SAVE_BEFORE_WEIGHT_SYNC&quot;) == &quot;1&quot;:
++                            _upb = self._policy_updates_per_batch()
++                            _will_be_last = (self.global_steps + _upb) &gt;= total_policy_updates
++                            if self.config.trainer.save_freq &gt; 0 and (
++                                _will_be_last or rollout_batch_idx % self.config.trainer.save_freq == 0
++                            ):
++                                with marked_timer(&quot;save_checkpoint&quot;, timing_raw, color=&quot;green&quot;):
++                                    # name the checkpoint with the POST-update step so the
++                                    # global_step_N directories match the late-save numbering
++                                    # and resume_mode=auto stays compatible.
++                                    _gs = self.global_steps
++                                    self.global_steps = _gs + _upb
++                                    try:
++                                        print(f&quot;[VESPO-CKPT] early save at step={self.global_steps} &quot;
++                                              f&quot;(rollout engine asleep, params resident)&quot;, flush=True)
++                                        self._save_checkpoint()
++                                    finally:
++                                        self.global_steps = _gs
++
+                         # update weights from trainer to rollout
+                         with marked_timer(&quot;update_weights&quot;, timing_raw, color=&quot;red&quot;):
+                             self.checkpoint_manager.update_weights(self.global_steps)
+@@ -647,13 +682,62 @@ class ISReshapeTrainer(RayPPOTrainer):
+                     max_steps_duration=self.max_steps_duration,
+                     redundant_time=self.config.trainer.esi_redundant_time,
+                 )
+-                if self.config.trainer.save_freq &gt; 0 and (
+-                    is_last_step or rollout_batch_idx % self.config.trainer.save_freq == 0 or esi_close_to_expiration
++                if (
++                    os.environ.get(&quot;VESPO_SAVE_BEFORE_WEIGHT_SYNC&quot;) != &quot;1&quot;
++                    and self.config.trainer.save_freq &gt; 0
++                    and (
++                        is_last_step
++                        or rollout_batch_idx % self.config.trainer.save_freq == 0
++                        or esi_close_to_expiration
++                    )
+                 ):
+                     if esi_close_to_expiration:
+                         print(&quot;Force saving checkpoint: ESI instance expiration approaching.&quot;)
+                     with marked_timer(&quot;save_checkpoint&quot;, timing_raw, color=&quot;green&quot;):
+-                        self._save_checkpoint()
++                        # VESPO_MEM_SNAPSHOT=1: dump a torch memory snapshot on ANY failure in the
++                        # save path. An earlier handler wrapped only buffer.param_data.resize_(),
++                        # but the observed OOM landed on a 594 MiB allocation later in checkpoint
++                        # writing, so it never fired. Wrap the whole block instead.
++                        if os.environ.get(&quot;VESPO_MEM_SNAPSHOT&quot;) == &quot;1&quot;:
++                            try:
++                                import torch as _t
++                                _t.cuda.memory._record_memory_history(max_entries=200000)
++                            except Exception as _e:
++                                print(f&quot;[VESPO-CKPT] record_memory_history failed: {_e}&quot;, flush=True)
++                        # Drain in-flight rollout requests before saving.
++                        #
++                        # NOTE: release_kv_cache_replicas() does NOT free GPU memory. Its engine-side
++                        # implementation is an empty stub with a &quot;TODO: support true release of
++                        # kv_cache&quot; (verl/workers/rollout/vllm_rollout/vllm_async_server.py:835-845),
++                        # so it only drains requests; the &quot;kv released in 0.0s&quot; below is a no-op
++                        # timing, not evidence of a release. Kept because draining before a save is
++                        # still correct, and so the pair is already wired if upstream implements it.
++                        #
++                        # What actually prevents the save-time OOM at megatron_utils.py:641 is the
++                        # permanent headroom from rollout.gpu_memory_utilization=0.60 -- see the long
++                        # comment in recipe/vespo/run/sync/vespo_paper_N_8.sh. Do NOT substitute
++                        # sleep_replicas()/wake_up_replicas() here: sleep frees the weights too and
++                        # wake_up_replicas() has zero callers anywhere in verl; using it wedged all
++                        # three runs on 2026-07-30 (save completed, iteration never finished).
++                        import time as _t
++                        _t0 = _t.time()
++                        self.checkpoint_manager.release_kv_cache_replicas()
++                        print(f&quot;[VESPO-CKPT] step={self.global_steps} requests drained; saving&quot;, flush=True)
++                        try:
++                            self._save_checkpoint()
++                        except Exception:
++                            if os.environ.get(&#x27;VESPO_MEM_SNAPSHOT&#x27;) == &#x27;1&#x27;:
++                                try:
++                                    import torch as _t
++                                    _pth = os.environ.get(&#x27;VESPO_SNAPSHOT_DIR&#x27;, &#x27;/tmp&#x27;) + f&#x27;/oom_driver_step{self.global_steps}.pickle&#x27;
++                                    _t.cuda.memory._dump_snapshot(_pth)
++                                    print(f&#x27;[VESPO-CKPT] snapshot -&gt; {_pth} (open at https://pytorch.org/memory_viz)&#x27;, flush=True)
++                                except Exception as _e:
++                                    print(f&#x27;[VESPO-CKPT] snapshot dump failed: {_e}&#x27;, flush=True)
++                            raise
++                        print(f&quot;[VESPO-CKPT] step={self.global_steps} save done at {_t.time()-_t0:.1f}s&quot;, flush=True)
++                        self.checkpoint_manager.resume_kv_cache_replicas()
++                        print(f&quot;[VESPO-CKPT] step={self.global_steps} save block total {_t.time()-_t0:.1f}s&quot;, flush=True)
+ 
+                 with marked_timer(&quot;stop_profile&quot;, timing_raw):
+                     next_step_profile = (
+</pre>
+
+<h2>3 · The debug procedure that worked</h2>
+<ol>
+<li><b>Extract the complete stack to a file, untruncated.</b> Four wrong diagnoses came from reasoning off a symptom string. → <code>tools/extract_oom.py</code></li>
+<li><b>Compute the failing allocation from first principles</b> (model config + parallelism) and check it against "Tried to allocate N GiB". A 4-decimal match proves you have the right object.</li>
+<li><b>Read the allocating code</b> to see what else is allocated alongside. <code>load_grad=True</code> means <i>four</i> buffers, not one.</li>
+<li><b>Diff the two failing runs frame by frame</b> before assuming one cause. Ours differed by 3 cosmetic lines → same root cause, so they pool as evidence.</li>
+<li><b>Read the library's own accounting code out of the running image.</b> <code>docker cp</code> from the exact tag; that is how <code>request_memory()</code> and the <code>release_kv_cache</code> stub were found.</li>
+<li><b>Measure per-process, in-pod.</b> <code>nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory</code>. This is ground truth.</li>
+<li><b>Capture per-allocation stacks in the process that holds the memory</b> (§1).</li>
+<li><b>Ablate one variable at a time on a 2-node rig.</b> Per-GPU memory depends on TP/EP, not node count.</li>
+<li><b>Write the prediction down before the trial</b>, including what would falsify it.</li>
+</ol>
+
+<h2>4 · One-time snippets worth keeping</h2>
+<h3>Read a library's source out of the exact running image</h3>
+<pre>cid=$(docker create registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0729c)
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu_worker.py ./
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/utils.py      ./
+docker cp "$cid":/usr/local/lib/python3.12/dist-packages/vllm/device_allocator/cumem.py ./
+docker rm "$cid"</pre>
+<h3>Exact per-GPU buffer arithmetic (Qwen3-30B-A3B, TP=2, EP=8)</h3>
+<pre>h,L,E,Emid,EP = 2048,48,128,768,8
+expert = L*(E//EP)*3*(h*Emid)      # 3,623,878,656 params
+print(expert*2/1024**3)            # 6.7500 GiB == the failing allocation</pre>
+<h3>Unmask verl's own phase-by-phase GPU memory logging</h3>
+<pre># engine_workers.py:58 -> logger.setLevel(os.getenv("VERL_LOGGING_LEVEL","WARN"))
+set_env_var "${TEMP_RUNTIME_ENV}" "VERL_LOGGING_LEVEL" "INFO"
+# reveals: Before/After resume weights, After update_weights, After resume kv_cache</pre>
+<h3>vLLM's own sleep accounting (free, already emitted)</h3>
+<pre>grep -o "Sleep mode freed [0-9.]* GiB memory, [0-9.]* GiB memory is still in use" run.log
+# -> "freed 103.83 GiB ... 5.9 GiB still in use"  == sleep is a real ~104 GiB lever</pre>
+<h3>Absolute paths + existence assert in every ad-hoc check</h3>
+<pre>L=/mnt/public_02/lichang93/jd_b200/vespo_dev/logs_sco
+f="$L/&lt;job&gt;.r0.log"; [ -e "$f" ] || { echo "FATAL: missing $f"; exit 1; }
+# `stat ... || echo 0` on a wrong path reports a healthy job as dead.</pre>
+
+<h2>5 · Traps that produced wrong answers (all mine)</h2>
+<table>
+<tr><th class="w">trap</th><th class="w">consequence</th></tr>
+<tr><td class="w"><b>PyTorch's OOM text names ONE pid</b>, but a TP=2 engine has <b>two</b> vLLM workers per GPU, both holding memory on both GPUs</td><td class="w">Produced a phantom "vLLM holds 124.55 GiB". Measured: <b>116.81</b>, corroborated by NVML (116.29) in a second run.</td></tr>
+<tr><td class="w"><code>device_used = total - free</code> is <b>device-wide</b></td><td class="w">Attributing it to vLLM produced a fictional "+7.68 GiB cuMem spike" that was really the trainer's own memory.</td></tr>
+<tr><td class="w">Hook placed in the process being edited, not the one holding memory</td><td class="w"><code>segments: 0</code>. Cost two capture attempts.</td></tr>
+<tr><td class="w"><code>nvidia-smi</code> "doesn't work in the container"</td><td class="w"><b>False.</b> It works in-pod. I ran it on a GPU-less login node and separately had a sampler die early writing zeros.</td></tr>
+<tr><td class="w">ray duplicates log lines (<code>[repeated 32x across cluster]</code>)</td><td class="w"><code>grep -c</code> reported 10 saves when there were 2. Judge by tqdm or <i>distinct</i> values.</td></tr>
+<tr><td class="w">Trials sharing an <code>EXP_NAME</code> resume from each other</td><td class="w">Silently voided an entire A/B — both arms terminated after one batch. Give each a unique <code>EXP_SUFFIX</code> and assert "Training from scratch".</td></tr>
+<tr><td class="w">Duplicate <code>--env</code> key</td><td class="w">sco rejects the whole submission: <code>the env key [X] is repeated</code>.</td></tr>
+<tr><td class="w"><code>ray job status</code> prints <b>lowercase</b> "succeeded"; v2 bootstrap grepped uppercase</td><td class="w">Every <b>successful</b> run burned 10 retries and was force-reported FAILED → <code>exit 1</code> → pods torn down. Fixed in <code>ray_bootstrap_follow_v3.sh</code>.</td></tr>
+</table>
+
+<h2>6 · Reproducing the bug, and the fix</h2>
+<pre># reproduce the OOM (2 nodes):
+GPU_MEM_UTIL=0.75 BATCH_SIZE=512 VAL_FULL=1 TOTAL_TRAINING_STEPS=12 \
+  TEST_FREQ=1 SAVE_FREQ=1 VESPO_MEM_SNAPSHOT=1 EXP_SUFFIX=_repro
+#   -> min free at restore ~17.5 GiB, OOM, worker snapshots written
+
+# the fix (same config + one env var):
+  VESPO_SAVE_BEFORE_WEIGHT_SYNC=1
+#   -> min free at restore ~101.5 GiB, 0 OOMs</pre>
+<p><b>Controls that must stay clean, or the mechanism is wrong:</b> <code>BATCH_SIZE=64</code> (low
+concurrency) never fails even over 24 cycles; <code>VAL_FULL=0</code> (960-generation burst) never fails
+even over 30 cycles — the spike decays before the save.</p>
+<table>
+<tr><th>trial</th><th class="n">util</th><th class="n">early saves</th><th class="n">OOMs</th><th class="n">min free</th><th class="n">KV cache</th></tr>
+<tr><td>diag2 (unfixed)</td><td class="n">0.75</td><td class="n">0</td><td class="n bad">210</td><td class="n bad">17.459</td><td class="n">—</td></tr>
+<tr><td>fix2</td><td class="n">0.75</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.451</td><td class="n">72.1 GiB</td></tr>
+<tr><td>fix080</td><td class="n">0.80</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.432</td><td class="n">79.1 GiB</td></tr>
+<tr><td>fix085</td><td class="n">0.85</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.426</td><td class="n ok">86.1 GiB</td></tr>
+<tr><td>fixresume</td><td class="n">0.75</td><td class="n">7</td><td class="n ok">0</td><td class="n">101.448</td><td class="w">resumed step 32 → wrote 34</td></tr>
+</table>
+<div class="key">Save-time headroom is ~101 GiB <b>regardless of utilization</b>, because sleep unmaps the
+whole pool. The save therefore stops constraining <code>gpu_memory_utilization</code> at all. 0.85 gives
+<b>68% more KV</b> than the 0.60 workaround it replaces. The ceiling above 0.85 is <b>untested</b> — do not
+assume a number beyond what is measured.</div>
+
+<h2>7 · Committed layout</h2>
+<pre>recipe/vespo/oom_forensics/
+  confs/     22 sco job configs (util sweep, long-context, cycles, concurrency,
+             repro, valburst, diag2-5, fix/fix080/fix085/fixresume) + ray_bootstrap_follow_v3.sh
+  tools/     extract_oom.py, vllm_growth.sh, cmp_resume.py,
+             early_save_fix.patch, snapshot_worker_hook.patch,
+             probe_megatron_utils.patch, probe_vllm_worker.patch
+  evidence/  full untruncated OOM extracts (2 runs, 710 + 422 occurrences),
+             per-rank memory censuses, snapshot_frame_attribution.txt,
+             perprocess_attribution.txt
+  reports/   vespo_oom_forensics.html, vespo_oom_forensics_probe_scripts.html</pre>
+<div class="note">The 837 MB of raw <code>.pickle</code> snapshots and 28 MB of sampler CSVs are
+<b>not</b> committed; they live at <code>oom_forensics/probe_*/</code> on PFS. Their conclusions are
+distilled into <code>evidence/snapshot_frame_attribution.txt</code> and
+<code>evidence/perprocess_attribution.txt</code>.</div>
+
+<h2>8 · Upstream status</h2>
+<p>verl <code>main</code> @ <code>76324f1d</code> (2026-07-31) <b>still has both root-cause elements</b>:
+<code>_validate</code>'s sleep gated behind <code>if self.use_rm</code> (<code>ray_trainer.py:642</code>),
+and <code>release_kv_cache</code> as an empty stub (<code>:815</code>). No commit addresses this failure
+mode. Upstream's own comment — <i>"replace with wake_up method once supported"</i> — confirms
+<code>wake_up</code> is unsupported and <code>update_weights()</code> is the sanctioned wake, which is why
+an earlier <code>sleep_replicas()</code>/<code>wake_up_replicas()</code> patch wedged three runs.</p>
+</div>

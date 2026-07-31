@@ -620,11 +620,46 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
         load_grad: Whether to load gradients.
         load_frozen_params: Whether to load frozen parameters.
     """
+    # ---- VESPO memory probe (opt-in: VESPO_MEM_PROBE=1). Prints the exact size of every
+    # buffer restored here and the free/total GPU memory before each resize, so the
+    # checkpoint-save OOM can be reconciled against a computed budget instead of inferred.
+    # Byte-identical behaviour when the env var is unset.
+    _probe = os.environ.get("VESPO_MEM_PROBE") == "1"
+    # VESPO_MEM_SNAPSHOT=1: record per-allocation stacks and dump a torch memory
+    # snapshot if the restore OOMs. Open the .pickle at https://pytorch.org/memory_viz
+    # to see every live block with the stack that allocated it -- this answers
+    # "what exactly is holding the memory" without any inference.
+    _snap = os.environ.get("VESPO_MEM_SNAPSHOT") == "1"
+    if _snap:
+        try:
+            torch.cuda.memory._record_memory_history(max_entries=200000)
+        except Exception as _e:
+            print(f"[MEMPROBE] could not record history: {_e}", flush=True)
+    if _probe:
+        import torch.distributed as _dist
+        _rank = _dist.get_rank() if _dist.is_initialized() else 0
+        def _mem(tag, extra=""):
+            free, total = get_torch_device().mem_get_info()
+            G = 1024 ** 3
+            print(f"[MEMPROBE] rank={_rank} {tag} free={free/G:.3f}GiB total={total/G:.3f}GiB "
+                  f"used={(total-free)/G:.3f}GiB torch_alloc={get_torch_device().memory_allocated()/G:.3f}GiB "
+                  f"torch_resv={get_torch_device().memory_reserved()/G:.3f}GiB {extra}", flush=True)
+        _mem("ENTER_load_megatron_model_to_gpu")
+
     for model_chunk in models:
         if isinstance(model_chunk, DDP):
             model_chunk_all_buffers = [model_chunk.buffers, model_chunk.expert_parallel_buffers]
-            for buffers in model_chunk_all_buffers:
-                for buffer in buffers:
+            for _bidx, buffers in enumerate(model_chunk_all_buffers):
+                _kind = "dense" if _bidx == 0 else "expert"
+                for _i, buffer in enumerate(buffers):
+                    if _probe:
+                        G = 1024 ** 3
+                        _ps = getattr(buffer, "param_data_size", 0)
+                        _gs = getattr(buffer, "grad_data_size", 0)
+                        _es = buffer.param_data.element_size() if hasattr(buffer, "param_data") else 0
+                        _mem(f"BUFFER[{_kind}#{_i}]",
+                             f"param_data_size={_ps} ({_ps*_es/G:.4f}GiB @ {_es}B/elt) "
+                             f"grad_data_size={_gs} dtype={getattr(buffer,'param_data',None) is not None and buffer.param_data.dtype}")
                     # sometimes, we don't want to load grad for pure inference
                     if load_grad and hasattr(buffer, "grad_data_size"):
                         current_storage_size = buffer.grad_data.storage().size()
@@ -637,10 +672,27 @@ def load_megatron_model_to_gpu(models, load_grad=True, load_frozen_params=True):
                             # zero in-place with current storage.
                             buffer.grad_data.zero_()
 
+                    if _probe:
+                        _mem(f"  after_grad_resize[{_kind}#{_i}]")
                     if buffer.param_data.storage().size() == 0:
-                        buffer.param_data.storage().resize_(buffer.param_data_size)
+                        try:
+                            buffer.param_data.storage().resize_(buffer.param_data_size)
+                        except Exception:
+                            if _snap:
+                                import torch.distributed as _d
+                                _r = _d.get_rank() if _d.is_initialized() else 0
+                                _p = os.environ.get("VESPO_SNAPSHOT_DIR", "/tmp") + f"/oom_rank{_r}.pickle"
+                                try:
+                                    torch.cuda.memory._dump_snapshot(_p)
+                                    print(f"[MEMPROBE] OOM -- torch memory snapshot written to {_p} "
+                                          f"(open at https://pytorch.org/memory_viz)", flush=True)
+                                except Exception as _e2:
+                                    print(f"[MEMPROBE] snapshot dump failed: {_e2}", flush=True)
+                            raise
                         # copy data from cpu to cuda
                         buffer.param_data.copy_(buffer.param_data.cpu_data, non_blocking=True)
+                    if _probe:
+                        _mem(f"  after_param_resize[{_kind}#{_i}]")
 
             # Load frozen parameters that were offloaded (e.g. base model in LoRA/PEFT)
             if load_frozen_params:

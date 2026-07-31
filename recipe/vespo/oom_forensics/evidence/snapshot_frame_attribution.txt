@@ -1,0 +1,41 @@
+torch memory snapshot, worker process, at the failing save (diag5, util 0.75)
+source: probe_lichang-vespo-diag5-0731/oom_worker_rank*_step2.pickle (15 ranks, ~58 MB each)
+hook  : verl/workers/engine/megatron/transformer_impl.py:save_checkpoint (runs in WorkerDict)
+
+rank file                           segs  reserved GiB  active GiB
+oom_worker_rank0_step2.pickle         19        17.859      17.478
+oom_worker_rank10_step2.pickle        15        17.602      16.909
+oom_worker_rank11_step2.pickle        18        18.014      17.492
+oom_worker_rank12_step2.pickle        17        17.848      17.504
+oom_worker_rank13_step2.pickle        15        17.885      17.483
+oom_worker_rank14_step2.pickle        19        17.668      16.909
+oom_worker_rank15_step2.pickle        16        17.904      17.512
+oom_worker_rank1_step2.pickle         18        17.859      17.483
+oom_worker_rank2_step2.pickle         15        17.627      16.894
+oom_worker_rank3_step2.pickle         19        17.902      17.478
+oom_worker_rank4_step2.pickle         19        17.920      17.489
+oom_worker_rank5_step2.pickle         20        18.021      17.470
+oom_worker_rank6_step2.pickle         13        18.414      18.055
+oom_worker_rank8_step2.pickle         17        17.693      16.909
+oom_worker_rank9_step2.pickle         14        17.932      17.491
+
+rank 0 live blocks by allocating frame:
+      GiB  blocks  frame
+    8.197       2  megatron_utils.py:667 load_megatron_model_to_gpu
+    8.197       2  megatron_utils.py:679 load_megatron_model_to_gpu
+    0.580       2  param_mapping.py:626 gather_from_tp_ranks
+    0.237      48  moe_utils.py:378 permute
+    0.125       4  transformer_engine.py:2232 forward
+    0.033      96  token_dispatcher.py:1224 setup_metadata
+    0.031       1  transformer_engine.py:1188 forward
+    0.031       1  kernels.py:1712 efficient_entropy_backward
+    0.029      48  token_dispatcher.py:1289 _indices_to_multihot
+    0.018      17  rotary_pos_embedding.py:168 get_emb
+    0.000       5  <no frame>
+    0.000       1  schedules.py:305 forward_step_calc_loss
+
+total active 17.478 GiB in 227 blocks
+
+NOTE 8.197+8.197=16.394 GiB == grad+param halves of the Megatron restore;
+each half = dense 1.4472 + expert 6.7500 = 8.1972 GiB, matching the value computed
+from config.json: 48 x (128/8) x 3 x (2048x768) x 2 B = 6.7500 GiB expert buffer.

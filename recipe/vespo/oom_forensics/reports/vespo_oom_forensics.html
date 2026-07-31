@@ -1,0 +1,472 @@
+<title>VESPO OOM forensics — full callstack &amp; exact memory accounting</title>
+<style>
+:root{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}}
+:root[data-theme=dark]{--bg:#161614;--fg:#e8e6e1;--mut:#9a978f;--line:#2e2c28;--card:#1e1c1a;--acc:#7fb894;--bad:#e08a7e;--warn:#d9bd6a;--code:#232120}
+:root[data-theme=light]{--bg:#fbfbfa;--fg:#1a1a18;--mut:#6b6b66;--line:#e3e3df;--card:#fff;--acc:#2f6f4f;--bad:#a4342a;--warn:#8a6d1f;--code:#f4f4f1}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:40px 22px 90px}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.02em}h2{font-size:19px;margin:44px 0 12px;padding-bottom:7px;border-bottom:1px solid var(--line)}
+h3{font-size:15.5px;margin:26px 0 8px;color:var(--acc)}
+.sub{color:var(--mut);font-size:13.5px;margin-bottom:26px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:16px 18px;margin:14px 0}
+pre{background:var(--code);border:1px solid var(--line);border-radius:7px;padding:13px;overflow-x:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;margin:10px 0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:12.5px ui-monospace,Menlo,monospace}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.5px;display:block;overflow-x:auto}
+th,td{text-align:left;padding:8px 11px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-weight:600;color:var(--mut);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+td.n{font-variant-numeric:tabular-nums}
+.bad{color:var(--bad);font-weight:600}.ok{color:var(--acc);font-weight:600}.warn{color:var(--warn);font-weight:600}
+.pill{display:inline-block;font-size:11px;padding:2px 9px;border-radius:99px;border:1px solid var(--line);color:var(--mut);margin-right:6px}
+.corr{border-left:3px solid var(--bad);padding-left:14px;margin:14px 0}
+.key{border-left:3px solid var(--acc);padding-left:14px;margin:14px 0}
+ul{padding-left:20px}li{margin:5px 0}
+.eq{font:13px ui-monospace,Menlo,monospace;background:var(--code);padding:10px 13px;border-radius:6px;border:1px solid var(--line);margin:9px 0;overflow-x:auto}
+</style>
+
+<div class="wrap">
+<h1>VESPO checkpoint-save OOM — full callstack, two-run ablation, exact memory accounting</h1>
+<div class="sub">UPDATED 2026-07-31 -- see <a href="#final">section 3c</a> (per-process measurement), which supersedes 3 and 3b -- see <a href="#measured">section 3b</a>, which supersedes section 3. Runs <code>pt-wx1ewnu9</code> and <code>pt-jbexb1fc</code> · Qwen3-30B-A3B-Base · 8×8 H200 (139.80 GiB) · generated 2026-07-31</div>
+
+<div class="corr">
+<strong>Corrections to what I told you earlier.</strong> Three of my previous statements were wrong, each from reading
+part of the picture:
+<ul>
+<li><b>"Responses lengthened until the reload had no headroom."</b> Disproven here. <code>pt-jbexb1fc</code> OOM'd at
+<b>resp_len 1030</b>, while the currently-healthy <code>pt-9mwuvifw</code> runs fine at <b>resp_len 5159</b> — longer than
+the 5061 at which the first run died. Response length is not causal.</li>
+<li><b>"<code>release_kv_cache_replicas()</code> is the fix."</b> It is a no-op stub
+(<code>vllm_async_server.py:835</code>, <code>#&nbsp;TODO: support true release of kv_cache</code>, empty body).</li>
+<li><b>"<code>sleep_replicas()</code>/<code>wake_up_replicas()</code> is the fix."</b> It wedged all three runs — nothing in
+the fit loop calls <code>wake_up()</code>.</li>
+</ul>
+Everything below is derived from the logged stacks, the model config, and the vLLM/verl source read out of the exact
+image <code>verl:vespo-0729c</code>.
+</div>
+
+<h2>1 · The failing allocation, computed exactly</h2>
+<p>The terminal frame is <code>megatron_utils.py:641</code> →
+<code>buffer.param_data.storage().resize_(buffer.param_data_size)</code>. The log says
+<em>"Tried to allocate 6.75 GiB"</em>. That number is fully determined by the model config and the Megatron sharding:</p>
+<div class="eq">
+experts_per_gpu = num_experts / EP = 128 / 8 = 16<br>
+params = L × experts_per_gpu × 3 × (hidden × moe_intermediate)<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = 48 × 16 × 3 × (2048 × 768) = 3,623,878,656<br>
+bytes(bf16) = 7,247,757,312 = <b>6.7500 GiB</b> &nbsp; ✓ matches the log exactly
+</div>
+<p>So the allocation that fails is precisely the <b>MoE expert parameter buffer</b> of one GPU.</p>
+
+<h3>The full restore sequence (why 6.75 GiB is not the whole story)</h3>
+<p><code>transformer_impl.py:630</code> calls <code>load_megatron_model_to_gpu(self.module, <b>load_grad=True</b>)</code>.
+The loop restores <em>grad then param</em>, over <em>dense then expert</em> buffers — four allocations, not one:</p>
+<table>
+<tr><th>#</th><th>buffer</th><th class="n">size</th><th class="n">cumulative</th><th>state</th></tr>
+<tr><td>1</td><td>dense <code>grad_data</code></td><td class="n">1.423 GiB</td><td class="n">1.423</td><td class="ok">ok</td></tr>
+<tr><td>2</td><td>dense <code>param_data</code></td><td class="n">1.423 GiB</td><td class="n">2.847</td><td class="ok">ok</td></tr>
+<tr><td>3</td><td>expert <code>grad_data</code></td><td class="n">6.750 GiB</td><td class="n">9.597</td><td class="ok">ok</td></tr>
+<tr><td>4</td><td>expert <code>param_data</code></td><td class="n">6.750 GiB</td><td class="n">16.347</td><td class="bad">OOM</td></tr>
+</table>
+<div class="key">
+<b>Independent confirmation.</b> The predicted 9.597 GiB already resident when call #4 fires matches the log's
+<em>"10.10 GiB is allocated by PyTorch"</em> to within 0.50 GiB (fragmentation + misc). The model of what is happening is
+therefore not a story — it reproduces the logged numbers.
+</div>
+<p>Peak trainer requirement at save = <b>16.35 GiB</b> torch + ~4.8 GiB CUDA context/non-torch ≈ <b>21.15 GiB</b>.</p>
+
+<h2>2 · Are the two OOMs the same cause? — line-by-line</h2>
+<p>Normalising the ray-session paths, the two stacks differ by <b>exactly three lines</b>, all cosmetic:</p>
+<pre>8,9c8,9
+&lt; recipe/vespo/code/trainer.py, line 630, in fit          # pre-patch
+&gt; recipe/vespo/code/trainer.py, line 705, in fit          # +75 lines of my patch above it
+&lt; verl/trainer/ppo/ray_trainer.py, line 1061, in _save_checkpoint
+&gt; verl/trainer/ppo/ray_trainer.py, line 1081, in _save_checkpoint
+11c11
+&lt; concurrent/futures/_base.py, line 449, in result
+&gt; concurrent/futures/_base.py, line 456, in result        # same call, timeout branch</pre>
+<p>Every semantic frame — <code>_save_checkpoint</code> → <code>engine_workers.py:717</code> → <code>:439</code> →
+<code>transformer_impl.py:630</code> → <code>megatron_utils.py:641</code> → <code>storage.resize_</code> — is identical.</p>
+
+<table>
+<tr><th>dimension</th><th>pt-wx1ewnu9</th><th>pt-jbexb1fc</th><th>same?</th></tr>
+<tr><td>terminal frame</td><td>megatron_utils.py:641</td><td>megatron_utils.py:641</td><td class="ok">yes</td></tr>
+<tr><td>allocation attempted</td><td class="n">6.75 GiB ×64/64 ranks</td><td class="n">6.75 GiB ×64/64 ranks</td><td class="ok">yes</td></tr>
+<tr><td>other-process footprint</td><td class="n">125.12 GiB mean</td><td class="n">122.56 GiB mean</td><td class="ok">yes (±2.6)</td></tr>
+<tr><td>free at failure</td><td class="n">3.93 GiB mean (0.10–6.20)</td><td class="n">2.35 GiB mean (1.08–2.29)</td><td class="ok">yes, both &lt; 6.75</td></tr>
+<tr><td>gpu_memory_utilization</td><td class="n">0.75</td><td class="n">0.75</td><td class="ok">yes</td></tr>
+<tr><td>trigger</td><td>save right after validation</td><td>save right after validation</td><td class="ok">yes</td></tr>
+<tr><td>step at failure</td><td class="n">~345 (batch 43)</td><td class="n">98 (batch 12)</td><td class="bad">no</td></tr>
+<tr><td>response length</td><td class="n">5061</td><td class="n">1030</td><td class="bad">no</td></tr>
+</table>
+
+<div class="key">
+<b>Verdict: identical root cause.</b> The two dimensions that differ — step and response length — are precisely the two
+that are <em>not</em> causal. Both runs fail because the trainer needs ~21 GiB at save time while vLLM is holding
+~123 GiB of a 139.80 GiB card. What differs is only <em>how soon</em> a save happened to land while free memory sat below
+6.75 GiB.
+</div>
+<p>Why one died at batch 43 and the other at batch 12: <code>pt-wx1ewnu9</code> ran <code>save_freq=11, test_freq=4</code>,
+so its saves at batches 11/22/33 were <em>not</em> preceded by a validation (vLLM asleep → memory free) and only batch 44 =
+lcm(4,11) collided. <code>pt-jbexb1fc</code> ran <code>save_freq=test_freq=4</code>, so <em>every</em> save follows a
+validation; it survived batches 4 and 8 on luck and lost at 12.</p>
+
+<h2>3 · The memory budget, and the part I cannot yet explain</h2>
+<p>From vLLM's own source in the running image (<code>v1/worker/utils.py:405</code>):</p>
+<pre>requested_memory = ceil(init_snapshot.total_memory * gpu_memory_utilization)
+available_kv_cache_memory = requested_memory - non_kv_cache_memory - cudagraph_memory_estimate</pre>
+<p>So vLLM <em>plans</em> to occupy <code>0.75 × 139.80 = 104.85 GiB</code>. Measured from the OOM census it occupies
+<b>122–125 GiB</b>.</p>
+<table>
+<tr><th>util</th><th class="n">requested</th><th class="n">observed</th><th class="n">overshoot</th><th class="n">+ trainer 21.15</th><th>outcome</th></tr>
+<tr><td>0.75</td><td class="n">104.85</td><td class="n">123.5</td><td class="n">+18.65</td><td class="n">144.6</td><td class="bad">OOM, deficit 4.8 GiB</td></tr>
+<tr><td>0.60</td><td class="n">83.88</td><td class="n">102.5 (pred)</td><td class="n">+18.65</td><td class="n">123.7</td><td class="ok">fits, headroom 16.1 GiB</td></tr>
+</table>
+<div class="corr">
+<b>Open question, stated as open.</b> I verified that <code>VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS</code> defaults to
+<b>True</b>, so CUDA-graph memory <em>is</em> already charged against the budget — my first hypothesis for the overshoot
+was wrong. I do <b>not</b> currently have a code-level explanation for the ~18.65 GiB by which vLLM exceeds its own
+requested budget. Candidates not yet discriminated: allocator retention across the sleep/wake cycles verl drives every
+step; weight-sync staging buffers in the vLLM process; runtime activation above the profiled peak. <b>Trial T1 below is
+designed to measure it rather than argue about it.</b>
+</div>
+
+
+<h2 id="measured">3b · MEASURED: the cuMem growth that actually causes it</h2>
+<div class="key"><b>Everything in section 3 above was superseded by measurement on 2026-07-31.</b>
+The trials below were run specifically to test it, and they falsified my utilization-overshoot model
+while identifying the real mechanism. The corrected account follows; section 3 is kept verbatim so the
+wrong reasoning stays on the record.</div>
+
+<h3>What the utilization sweep showed (4 trials, 2 nodes each)</h3>
+<table>
+<tr><th>util</th><th class="n">vLLM requested</th><th class="n">KV cache</th><th class="n">non-KV</th><th class="n">used@save</th><th>save</th></tr>
+<tr><td>0.60</td><td class="n">83.88</td><td class="n">51.15</td><td class="n">32.73</td><td class="n">89.51</td><td class="ok">OK</td></tr>
+<tr><td>0.70</td><td class="n">97.86</td><td class="n">65.13</td><td class="n">32.73</td><td class="n">103.50</td><td class="ok">OK</td></tr>
+<tr><td>0.75</td><td class="n">104.85</td><td class="n">72.12</td><td class="n">32.73</td><td class="n">110.61</td><td class="ok">OK</td></tr>
+<tr><td>0.80</td><td class="n">111.84</td><td class="n">79.11</td><td class="n">32.73</td><td class="n">117.34</td><td class="ok">OK</td></tr>
+</table>
+<p><code>requested = util x 139.80</code> holds exactly; non-KV is <b>constant at 32.73 GiB</b>; and
+<code>used@save = 139.50 x util + 5.85</code> (slope ratio to the card <b>0.998</b>). <b>There is no
+utilization overshoot.</b> My predicted threshold util* = 0.715 was falsified: 0.75 and 0.80 both saved
+cleanly. Long-context A/B (max_model_len 3072 -> 16384) also changed nothing: 89.51 -> 89.2/89.5 at
+u0.60, 110.61 -> 110.6/110.7 at u0.75.</p>
+
+<h3>The real mechanism: a transient cuMem spike during high-concurrency generation</h3>
+<p>vLLM runs with <code>enable_sleep_mode=True</code>. Its KV pool is allocated through cuMem* APIs that
+<code>torch.cuda.memory_reserved()</code> does not count -- when asleep the probe reads
+<code>torch_alloc=0.000</code> while the process still holds 23 GiB. Measuring from inside the vLLM worker
+(<code>vLLMColocateWorkerExtension</code>) at util 0.75 with production's 512 sequences/engine:</p>
+<table>
+<tr><th>ticks</th><th class="n">vLLM own</th><th class="n">torch_alloc</th><th class="n">cuMem</th><th>phase</th></tr>
+<tr><td>n=2-33</td><td class="n">106.3 - 107.0</td><td class="n">100.99</td><td class="n">5.3 - 6.0</td><td>baseline</td></tr>
+<tr><td>n=42-44</td><td class="n">109.7</td><td class="n">100.99</td><td class="n">8.7</td><td>rising</td></tr>
+<tr><td>n=45-56</td><td class="n bad">126.1 - 128.2</td><td class="n">100.99</td><td class="n bad">25.1 - 27.2</td><td class="bad">PEAK (~3 min)</td></tr>
+<tr><td>n=57-90</td><td class="n">110.0</td><td class="n">100.99</td><td class="n">9.0</td><td>fallen back</td></tr>
+</table>
+<div class="key"><b>It is a spike, not accumulation.</b> An earlier reading of this data as
+"~1.1 GiB growth per cycle" was wrong -- that was the rising edge of a spike sampled mid-flight. The pool
+returns to ~9 GiB afterwards, and the peak is <b>stable at 128.16 / 128.18 / 128.19 GiB across three
+occurrences</b> (+/-0.03). <code>torch_alloc</code> is pinned at 100.988 GiB the whole time, so every byte
+of the spike is cuMem.</div>
+<div class="key"><b>Independent corroboration.</b> This in-process probe reads <b>128.2 GiB</b>; NVML's
+per-process accounting during the production crash reported <b>124.55 GiB</b> for the vLLM process. Two
+unrelated measurement paths, same value.</div>
+
+<h3>Why the failure is intermittent</h3>
+<p>Free memory at the save is bimodal: <b>11.6 GiB</b> inside the spike window, <b>29.8 GiB</b> outside it.
+The restore needs 16.35 GiB and allocates incrementally, so a save landing inside the window dies at the
+fourth allocation:</p>
+<div class="eq">
+free 11.64 -> dense grad 1.447 -> 10.20 -> dense param 1.447 -> 8.75<br>
+&nbsp;&nbsp;-> expert grad 6.750 -> <b>2.00</b> -> expert param 6.750 -> <b class="bad">OOM (needs 6.75, has 2.00)</b>
+</div>
+<p>~2 GiB free at failure sits inside production's observed 0.27-6.20 GiB range. This resolves every
+remaining oddity: saves <i>not</i> preceded by a validation succeed (no spike -- production batches
+11/22/33); the same config passes or fails depending only on where the save lands; and low-concurrency
+runs never fail at all.</p>
+
+<h3>Controls</h3>
+<table>
+<tr><th>trial</th><th class="n">seq/engine</th><th class="n">cycles</th><th class="n">peak vLLM</th><th>outcome</th></tr>
+<tr><td>cycles-u075</td><td class="n">64</td><td class="n">24</td><td class="n">~111</td><td class="ok">no OOM (save-point drift only 0.9 GiB)</td></tr>
+<tr><td>conc-u075</td><td class="n">512</td><td class="n">4</td><td class="n">128.09</td><td class="ok">no OOM (spike decayed before save)</td></tr>
+<tr><td>repro-u075</td><td class="n">512</td><td class="n">30</td><td class="n">128.19</td><td>running</td></tr>
+<tr><td>production</td><td class="n">512</td><td class="n">12-43</td><td class="n">124.55 (NVML)</td><td class="bad">OOM</td></tr>
+</table>
+<p><b>Cycle count alone does nothing</b> -- 24 cycles at 64 seq/engine is flat. <b>Concurrency drives the
+spike.</b> The OOM additionally requires the spike to still be up when the save fires, which is why the
+trials with a short (960-generation) validation burst survive while production's 19,200-generation burst
+does not.</p>
+<div class="corr"><b>Correction to an earlier claim in this report.</b> I wrote that
+<code>gpu_memory_utilization=0.60</code> only "delays" the threshold. That was based on the accumulation
+model, which is wrong. Because the peak is a stable ceiling rather than a rising trend, shifting the whole
+curve down ~21 GiB puts even the peak within budget -- 0.60 is a sound mitigation, not a delaying tactic.
+It does not remove the spike; it makes the spike fit.</div>
+
+<h2 id="final">3c · FINAL: per-process measurement settles it</h2>
+<div class="key"><b>This section supersedes 3 and 3b.</b> Everything here is measured per-process with
+<code>nvidia-smi --query-compute-apps</code> <i>inside the pod</i>, cross-checked against NVML in a second
+run and against vLLM's own sleep log. Earlier sections reasoned from PyTorch's OOM text and from a
+device-wide metric; both were wrong in ways documented below.</div>
+
+<h3>What each process actually holds</h3>
+<table>
+<tr><th>run</th><th class="n">peak total</th><th class="n">vLLM</th><th class="n">trainer</th><th>outcome</th></tr>
+<tr><td>diag2 (unfixed, util 0.75)</td><td class="n bad">139.66</td><td class="n">116.81</td><td class="n">22.85</td><td class="bad">OOM (card = 139.80)</td></tr>
+<tr><td>fix2 (early save, util 0.75)</td><td class="n">123.59</td><td class="n">118.51</td><td class="n">5.08</td><td class="ok">fine</td></tr>
+<tr><td>diag2 at max-trainer</td><td class="n">53.98</td><td class="n">4.01 (asleep)</td><td class="n">49.97</td><td>—</td></tr>
+<tr><td>fix2 at max-trainer</td><td class="n">54.39</td><td class="n">4.01 (asleep)</td><td class="n bad">50.38</td><td>—</td></tr>
+</table>
+
+<h3>The save needs ~50 GiB, not 16.9 GiB</h3>
+<p>The four Megatron buffer restores (1.447 + 1.447 + 6.750 + 6.750 = 16.4 GiB) are only the <i>first</i>
+part of a save; HF conversion and serialization take it to <b>50.38 GiB</b> measured. The unfixed run
+never got there -- it died at <b>22.85 GiB</b>, partway through, which is why the failing allocation was a
+594 MiB serialization buffer rather than the 6.75 GiB expert buffer.</p>
+<div class="eq">
+vLLM awake @ util 0.75 &nbsp;&nbsp;<b>116.81 GiB</b><br>
+trainer needs to save &nbsp;&nbsp;&nbsp;<b>&nbsp;50.38 GiB</b><br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;──────────<br>
+&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<b>167.19 GiB</b> &nbsp; vs a <b>139.80 GiB</b> card &nbsp;→&nbsp; <b class="bad">cannot fit, by 27.4 GiB</b>
+</div>
+<p><b>The overlap was never satisfiable.</b> The fix does not buy margin -- it removes the overlap, by
+performing the save while the engine is asleep (<b>4.01 GiB</b>): 50.38 + 4.01 = 54.4 GiB, under 40% of
+the card. This is also why <code>gpu_memory_utilization=0.60</code> is a workaround rather than a fix: it
+lowers vLLM to ~95 GiB so the trainer gets further before colliding, but the phases still overlap.</p>
+
+
+<h3>Per-allocation capture (torch memory snapshot, worker process)</h3>
+<p>15 worker snapshots (~58 MB each) captured at the failing save,
+<code>oom_forensics/probe_lichang-vespo-diag5-0731/oom_worker_rank*_step2.pickle</code>, openable at
+<a href="https://pytorch.org/memory_viz">pytorch.org/memory_viz</a>. Every rank shows ~17.9 GiB reserved /
+~17.5 GiB active. Aggregating rank 0's live blocks by allocating frame:</p>
+<table>
+<tr><th class="n">GiB</th><th class="n">blocks</th><th>allocating frame</th></tr>
+<tr><td class="n bad">8.197</td><td class="n">2</td><td><code>megatron_utils.py:667 load_megatron_model_to_gpu</code> (grad_data)</td></tr>
+<tr><td class="n bad">8.197</td><td class="n">2</td><td><code>megatron_utils.py:679 load_megatron_model_to_gpu</code> (param_data)</td></tr>
+<tr><td class="n">0.580</td><td class="n">2</td><td><code>param_mapping.py:626 gather_from_tp_ranks</code></td></tr>
+<tr><td class="n">0.237</td><td class="n">48</td><td><code>moe_utils.py:378 permute</code></td></tr>
+<tr><td class="n">0.125</td><td class="n">4</td><td><code>transformer_engine.py:2232 forward</code></td></tr>
+<tr><td class="n">17.478</td><td class="n">227</td><td><b>total active</b></td></tr>
+</table>
+<div class="key"><b>The snapshot reproduces the config-derived arithmetic exactly.</b>
+8.197 + 8.197 = <b>16.394 GiB</b> is the grad and param halves of the restore, and each half is
+dense 1.4472 + expert 6.7500 = <b>8.1972 GiB</b> -- the value computed from
+<code>48 x (128/8) x 3 x (2048x768) x 2 B</code> at the start of this investigation, matched to three
+decimals by an independent measurement path. The trainer then continues toward ~50 GiB for HF conversion
+and serialization, which is where the 594 MiB allocation fails while vLLM holds ~117 GiB.</div>
+<div class="corr"><b>Three failed capture attempts before this one, all my errors:</b> (1) handler scoped
+to <code>param_data.resize_()</code>, but the OOM lands on a later 594 MiB allocation, so it never fired;
+(2) <code>VESPO_SNAPSHOT_DIR</code> expanded to empty (used before assignment) so the file went to
+ephemeral container root; (3) the hook sat in the driver (<code>TaskRunner</code>) process, which holds no
+model memory -- the dump had <code>segments: 0</code>. The working hook is in
+<code>verl/workers/engine/megatron/transformer_impl.py:save_checkpoint</code>, which runs in
+<code>WorkerDict</code> and wraps both the reload and the checkpoint write.</div>
+<h3>Validation: controlled A/B, three utilizations</h3>
+<table>
+<tr><th>trial</th><th class="n">util</th><th class="n">early saves</th><th class="n">OOMs</th><th class="n">min free at restore</th></tr>
+<tr><td>diag2 (unfixed)</td><td class="n">0.75</td><td class="n">0</td><td class="n bad">210</td><td class="n bad">17.459</td></tr>
+<tr><td>fix2</td><td class="n">0.75</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.451</td></tr>
+<tr><td>fix080</td><td class="n">0.80</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.432</td></tr>
+<tr><td>fix085</td><td class="n">0.85</td><td class="n">11</td><td class="n ok">0</td><td class="n">101.426</td></tr>
+<tr><td>fixresume</td><td class="n">0.75</td><td class="n">3</td><td class="n ok">0</td><td class="n">101.448</td></tr>
+</table>
+<p>Headroom at the save is <b>~101 GiB regardless of utilization</b>, because sleep unmaps the whole pool.
+The save therefore stops constraining <code>gpu_memory_utilization</code> at all. <b>Resume verified:</b>
+<code>fixresume</code> loaded an early-save checkpoint (<code>global_step_32</code>), trained forward, and
+wrote <code>global_step_34</code> -- so the <code>global_steps + policy_updates_per_batch</code> naming stays
+compatible with <code>resume_mode=auto</code>.</p>
+
+<h3>The fix</h3>
+<p>Opt-in via <code>VESPO_SAVE_BEFORE_WEIGHT_SYNC=1</code>. Move <code>_save_checkpoint()</code> from after
+<code>_validate()</code> to between <code>_update_actor()</code> and <code>update_weights()</code>, where the
+engine is still asleep from the post-generation <code>sleep_replicas()</code>. The existing
+<code>update_weights()</code> immediately after wakes it, so the awake-before-next-generation invariant holds
+with no new sleep/wake call.</p>
+<div class="corr"><b>Claims in earlier sections that measurement disproved.</b>
+<ul>
+<li>"vLLM holds 124.55 GiB" -- PyTorch's OOM text names one PID, but there are <b>two</b> vLLM workers per
+GPU (TP=2 spans 2 GPUs, both hold memory on both). Measured: <b>116.81 GiB</b>, matching NVML's 116.29 in a
+second run.</li>
+<li>"cuMem pool spikes to 128 GiB" -- that metric was device-wide and included the trainer.</li>
+<li>"nvidia-smi doesn't work in this container" -- false; it works in-pod. I ran it on a GPU-less login node
+and my first sampler died early writing zeros.</li>
+<li>"The save needs 16.9 GiB" -- that is only the buffer restores; the full save needs <b>50.38 GiB</b>.</li>
+<li>"The fix will be faster" -- it is not. <code>param_offload</code> evicts params after the actor update,
+so the restore still runs.</li>
+</ul></div>
+<p><b>Upstream status:</b> verl <code>main</code> @ 76324f1d (2026-07-31) still has both root-cause elements
+-- <code>_validate</code>'s sleep gated behind <code>if self.use_rm</code> (<code>ray_trainer.py:642</code>)
+and <code>release_kv_cache</code> as an empty stub (<code>:815</code>). Upstream's own comment
+<i>"replace with wake_up method once supported"</i> confirms <code>wake_up</code> is unsupported and
+<code>update_weights()</code> is the sanctioned wake.</p>
+<h2>4 · Proposed fix and the trials that would prove it</h2>
+<p>The fix in place is <code>gpu_memory_utilization: 0.75 → 0.60</code>, which buys
+<code>0.15 × 139.80 = 20.97 GiB</code> — comfortably more than the 4.8 GiB deficit. Two runs are currently healthy on it
+(<code>pt-9mwuvifw</code>, <code>pt-k7fuxcs7</code>: 9 post-validation saves, 0 OOMs, including at resp_len 5159 where 0.75 failed).
+That is strong evidence but it is <em>not</em> a controlled measurement, and it does not tell us where the true margin is.</p>
+
+<h3>Falsifiable prediction</h3>
+<div class="eq">
+footprint(util) ≈ util × 139.80 + 18.65 &nbsp;&nbsp;;&nbsp;&nbsp; save succeeds ⟺ footprint + 21.15 ≤ 139.80<br>
+⟹ <b>threshold util* = (139.80 − 21.15 − 18.65) / 139.80 = 0.715</b>
+</div>
+<p>So the model predicts <b>util ≤ 0.70 passes and util ≥ 0.75 fails</b>. That is a sharp, falsifiable line, and the sweep
+below tests exactly it. If 0.70 fails, the linear-overshoot model is wrong and I would revisit rather than patch around it.</p>
+
+<h3>Trial design — 4 concurrent 2-node jobs on the 8 idle nodes</h3>
+<p>Per-GPU memory depends on TP=2 and EP=8 (16 GPUs), <b>not</b> on node count, so a 2-node job reproduces the exact
+per-GPU budget at a quarter of the cost. Each job: load model → 1 short generation batch → 1 validation → 1 checkpoint
+save, with a background probe sampling <code>nvidia-smi --query-compute-apps=pid,used_memory</code> every 5 s to PFS.</p>
+<table>
+<tr><th>trial</th><th class="n">util</th><th class="n">predicted footprint</th><th class="n">predicted free at save</th><th>predicted outcome</th></tr>
+<tr><td>T1-a</td><td class="n">0.60</td><td class="n">102.5</td><td class="n">16.1</td><td class="ok">save OK</td></tr>
+<tr><td>T1-b</td><td class="n">0.70</td><td class="n">116.5</td><td class="n">2.2</td><td class="warn">marginal — the discriminating point</td></tr>
+<tr><td>T1-c</td><td class="n">0.75</td><td class="n">123.5</td><td class="n">−4.8</td><td class="bad">OOM expected</td></tr>
+<tr><td>T1-d</td><td class="n">0.80</td><td class="n">130.5</td><td class="n">−11.8</td><td class="bad">OOM expected</td></tr>
+</table>
+<p>What each trial yields: (i) the measured <code>footprint(util)</code> curve, which quantifies the 18.65 GiB overshoot
+directly and tells us whether it is constant or scales with util; (ii) a pass/fail boundary to compare against the
+predicted 0.715; (iii) confirmation that the probe sees vLLM — not some other process — holding the memory, which closes
+the one attribution assumption still resting on PyTorch's OOM text.</p>
+<div class="key"><b>Why this matters beyond the immediate fix.</b> 0.60 was chosen because it was safely far from the
+cliff, not because we know where the cliff is. If the true threshold is 0.715, then 0.70 would recover ~14 GiB of KV cache
+— roughly 28% more concurrent sequences — at no risk. If the overshoot instead scales with util, the safe setting may be
+lower than 0.60 for longer runs. Neither can be settled without T1.</div>
+
+<h2>5 · Artifacts</h2>
+<ul>
+<li><code>oom_forensics/oom_0730_vespo_pt-wx1ewnu9.log</code> — 14,938 lines, 710 OOM occurrences, ANSI stripped, otherwise verbatim</li>
+<li><code>oom_forensics/oom_0730_vespo_pt-jbexb1fc.log</code> — 10,658 lines, 422 OOM occurrences</li>
+<li><code>oom_forensics/*_memory_census.txt</code> — every distinct (alloc, free, this_proc, other_proc) tuple, 64 ranks each</li>
+<li><code>oom_forensics/stack_A.txt</code>, <code>stack_B.txt</code> — normalised stacks used for the diff above</li>
+</ul>
+
+<h2>Appendix · Full callstack, run pt-wx1ewnu9 (verbatim)</h2>
+<pre>Traceback (most recent call last):
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 109, in main
+    run_is_reshape_ppo(config)
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 149, in run_is_reshape_ppo
+    ray.get(runner.run.remote(config))
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/auto_init_hook.py&quot;, line 22, in auto_init_wrapper
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/client_mode_hook.py&quot;, line 110, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/worker.py&quot;, line 2968, in get
+    values, debugger_breakpoint = worker.get_objects(
+                                  ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/worker.py&quot;, line 1050, in get_objects
+    raise value.as_instanceof_cause()
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::TaskRunner.run() (pid=12169, ip=10.120.7.106, actor_id=7cca5ddecf945c3b8ba3811e03000000, repr=&lt;main_ppo.TaskRunner object at 0x7f0c676c58b0&gt;)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 329, in run
+    trainer.fit()
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/trainer.py&quot;, line 630, in fit
+    self._save_checkpoint()
+  File &quot;&lt;workdir&gt;/verl/trainer/ppo/ray_trainer.py&quot;, line 1061, in _save_checkpoint
+    self.actor_rollout_wg.save_checkpoint(
+  File &quot;&lt;workdir&gt;/verl/single_controller/ray/base.py&quot;, line 56, in __call__
+    output = ray.get(output)
+             ^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^
+                                  ^^^^^^^^^^^^^^^^^^^
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::WorkerDict.actor_rollout_save_checkpoint() (pid=472, ip=10.120.1.58, actor_id=1e940d4a9c809922580c55c703000000, repr=&lt;verl.single_controller.ray.base.WorkerDict object at 0x7f703419c680&gt;)
+  File &quot;/usr/lib/python3.12/concurrent/futures/_base.py&quot;, line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/lib/python3.12/concurrent/futures/_base.py&quot;, line 401, in __get_result
+    raise self._exception
+           ^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/single_controller/ray/base.py&quot;, line 939, in func
+    return getattr(self.worker_dict[key], name)(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/single_controller/base/decorator.py&quot;, line 431, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/utils/transferqueue_utils.py&quot;, line 327, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine_workers.py&quot;, line 717, in save_checkpoint
+    self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+  File &quot;&lt;workdir&gt;/verl/single_controller/base/decorator.py&quot;, line 431, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/utils/transferqueue_utils.py&quot;, line 327, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine_workers.py&quot;, line 439, in save_checkpoint
+    return self.engine.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine/megatron/transformer_impl.py&quot;, line 630, in save_checkpoint
+    load_megatron_model_to_gpu(self.module, load_grad=True)
+</pre>
+<h2>Appendix · Full callstack, run pt-jbexb1fc (verbatim)</h2>
+<pre>Traceback (most recent call last):
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 109, in main
+    run_is_reshape_ppo(config)
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 149, in run_is_reshape_ppo
+    ray.get(runner.run.remote(config))
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/auto_init_hook.py&quot;, line 22, in auto_init_wrapper
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/client_mode_hook.py&quot;, line 110, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/worker.py&quot;, line 2968, in get
+    values, debugger_breakpoint = worker.get_objects(
+                                  ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/local/lib/python3.12/dist-packages/ray/_private/worker.py&quot;, line 1050, in get_objects
+    raise value.as_instanceof_cause()
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::TaskRunner.run() (pid=12519, ip=10.120.6.239, actor_id=eb8b4e8ee2e8d9810a669cfb03000000, repr=&lt;main_ppo.TaskRunner object at 0x7faf2844d460&gt;)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/main_ppo.py&quot;, line 329, in run
+    trainer.fit()
+  File &quot;&lt;workdir&gt;/recipe/vespo/code/trainer.py&quot;, line 705, in fit
+    self._save_checkpoint()
+  File &quot;&lt;workdir&gt;/verl/trainer/ppo/ray_trainer.py&quot;, line 1081, in _save_checkpoint
+    self.actor_rollout_wg.save_checkpoint(
+  File &quot;&lt;workdir&gt;/verl/single_controller/ray/base.py&quot;, line 56, in __call__
+    output = ray.get(output)
+             ^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^
+                                  ^^^^^^^^^^^^^^^^^^^
+ray.exceptions.RayTaskError(OutOfMemoryError): ray::WorkerDict.actor_rollout_save_checkpoint() (pid=367, ip=10.120.7.24, actor_id=a817074126106393985278a003000000, repr=&lt;verl.single_controller.ray.base.WorkerDict object at 0x7eebc6edc050&gt;)
+  File &quot;/usr/lib/python3.12/concurrent/futures/_base.py&quot;, line 456, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File &quot;/usr/lib/python3.12/concurrent/futures/_base.py&quot;, line 401, in __get_result
+    raise self._exception
+           ^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/single_controller/ray/base.py&quot;, line 939, in func
+    return getattr(self.worker_dict[key], name)(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/single_controller/base/decorator.py&quot;, line 431, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/utils/transferqueue_utils.py&quot;, line 327, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine_workers.py&quot;, line 717, in save_checkpoint
+    self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+  File &quot;&lt;workdir&gt;/verl/single_controller/base/decorator.py&quot;, line 431, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/utils/transferqueue_utils.py&quot;, line 327, in inner
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine_workers.py&quot;, line 439, in save_checkpoint
+    return self.engine.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File &quot;&lt;workdir&gt;/verl/workers/engine/megatron/transformer_impl.py&quot;, line 630, in save_checkpoint
+    load_megatron_model_to_gpu(self.module, load_grad=True)
+</pre>
+</div>

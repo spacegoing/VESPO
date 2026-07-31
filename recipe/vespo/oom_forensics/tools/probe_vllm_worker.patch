@@ -1,0 +1,101 @@
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 07718802..a460661d 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -160,6 +160,96 @@ class vLLMColocateWorkerExtension:
+     def __new__(cls, **kwargs):
+         set_death_signal()
+ 
++        # ---- VESPO vLLM-side memory probe (opt-in: VESPO_VLLM_MEM_PROBE=1) --------------
++        # Measures what the vLLM process ACTUALLY holds, from inside that process. The
++        # trainer-side probe can only see device totals via mem_get_info(); it cannot
++        # attribute the remainder. This matters because vLLM runs with enable_sleep_mode,
++        # whose CuMemAllocator allocates the KV pool through cuMem* APIs that are NOT
++        # counted by torch.cuda.memory_reserved(). If reserved() << the device usage
++        # attributable to vLLM, that gap IS the cuMem pool -- which is the leading
++        # candidate for the ~19.8 GiB unaccounted in the production OOM census.
++        if os.environ.get("VESPO_VLLM_MEM_PROBE") == "1":
++            import threading, time as _time
++            import torch as _torch
++
++            def _report():
++                G = 1024 ** 3
++                dev = _torch.cuda.current_device()
++                mypid = os.getpid()
++                nvml = None
++                try:
++                    import pynvml
++                    pynvml.nvmlInit()
++                    # Do NOT map by torch index (CUDA_VISIBLE_DEVICES shifts it) nor by
++                    # pci_bus_id (an int in torch 2.11, not a str -- that raised).
++                    # Instead find the device whose process list contains OUR pid.
++                    def _procs(h):
++                        for fn in ("nvmlDeviceGetComputeRunningProcesses_v3",
++                                   "nvmlDeviceGetComputeRunningProcesses"):
++                            try:
++                                return getattr(pynvml, fn)(h)
++                            except Exception:
++                                continue
++                        return []
++                    for i in range(pynvml.nvmlDeviceGetCount()):
++                        h = pynvml.nvmlDeviceGetHandleByIndex(i)
++                        if any(pr.pid == mypid for pr in _procs(h)):
++                            nvml = h
++                            print(f"[VLLMMEM] bound to nvml device index {i} for pid {mypid}", flush=True)
++                            break
++                    if nvml is None:
++                        print(f"[VLLMMEM] pid {mypid} not found in any NVML device process list "
++                              f"(container PID namespace?); per-PID attribution disabled", flush=True)
++                except Exception as _e:
++                    print(f"[VLLMMEM] pynvml unavailable ({_e}); per-PID attribution disabled", flush=True)
++                n = 0
++                while True:
++                    try:
++                        free, total = _torch.cuda.mem_get_info(dev)
++                        alloc = _torch.cuda.memory_allocated(dev)
++                        resv = _torch.cuda.memory_reserved(dev)
++                        # PER-PID footprint: the ONLY unambiguous measure of what THIS process
++                        # holds. device_used = total-free is device-wide and includes the
++                        # Megatron trainer, which previously made vLLM look like it was growing
++                        # when it was the trainer allocating during update_actor.
++                        mine = others = -1.0
++                        if nvml is not None:
++                            import pynvml
++                            procs = []
++                            for fn in ("nvmlDeviceGetComputeRunningProcesses_v3",
++                                       "nvmlDeviceGetComputeRunningProcesses"):
++                                try:
++                                    procs = getattr(pynvml, fn)(nvml); break
++                                except Exception:
++                                    continue
++                            mine = others = 0.0
++                            for pr in procs:
++                                used = getattr(pr, "usedGpuMemory", None) or 0
++                                if pr.pid == mypid:
++                                    mine += used / G
++                                else:
++                                    others += used / G
++                        print(f"[VLLMMEM] dev={dev} pid={mypid} n={n} "
++                              f"nvml_self={mine:.3f}GiB nvml_others={others:.3f}GiB "
++                              f"device_used={(total-free)/G:.3f}GiB free={free/G:.3f}GiB "
++                              f"torch_alloc={alloc/G:.3f}GiB torch_resv={resv/G:.3f}GiB "
++                              f"self_nontorch={(mine - resv/G) if mine>=0 else -1:.3f}GiB", flush=True)
++                    except Exception as _e:
++                        print(f"[VLLMMEM] probe error: {_e}", flush=True)
++                    n += 1
++                    _time.sleep(float(os.environ.get("VESPO_VLLM_MEM_PROBE_SEC", "15")))
++
++            threading.Thread(target=_report, daemon=True, name="vespo-vllm-mem-probe").start()
++
++            if os.environ.get("VESPO_VLLM_MEM_SNAPSHOT") == "1":
++                # per-allocation stacks -> attributes every byte torch knows about
++                try:
++                    _torch.cuda.memory._record_memory_history(max_entries=200000)
++                    print("[VLLMMEM] recording allocation history", flush=True)
++                except Exception as _e:
++                    print(f"[VLLMMEM] could not record history: {_e}", flush=True)
++        # ---------------------------------------------------------------------------------
++
+         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
+             from verl.workers.engine.utils import enable_full_determinism
+ 

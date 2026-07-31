@@ -1,0 +1,112 @@
+diff --git a/recipe/vespo/code/trainer.py b/recipe/vespo/code/trainer.py
+index e7729a39..05a81a14 100644
+--- a/recipe/vespo/code/trainer.py
++++ b/recipe/vespo/code/trainer.py
+@@ -516,6 +516,41 @@ class ISReshapeTrainer(RayPPOTrainer):
+                         with marked_timer("update_actor", timing_raw, color="red"):
+                             actor_output = self._update_actor(batch)
+ 
++                        # ---- EARLY CHECKPOINT SAVE (opt-in: VESPO_SAVE_BEFORE_WEIGHT_SYNC=1) ----
++                        # WHY HERE: this is the only point in the iteration where the rollout
++                        # engine is asleep AND the Megatron params are already resident on GPU.
++                        #   line ~311  sleep_replicas() after generate_sequences -> vLLM ~6 GiB
++                        #              (vLLM's own log: "Sleep mode freed 103.83 GiB ... 5.9 GiB
++                        #               still in use"), so ~134 GiB is free here.
++                        #   line ~517  _update_actor() just ran, so buffer.param_data is non-empty
++                        #              and load_megatron_model_to_gpu() short-circuits on
++                        #              `if buffer.param_data.storage().size() == 0` -- the 16.9 GiB
++                        #              CPU->GPU restore does not happen at all.
++                        #   line ~520  update_weights() below wakes the engine immediately after,
++                        #              so the "awake before the next generate_sequences" invariant
++                        #              is preserved with no new sleep/wake call. (An earlier attempt
++                        #              that slept around the LATE save broke exactly that invariant.)
++                        # The default (late) save at ~line 655 runs with vLLM awake (~104 GiB
++                        # torch-reserved) and must reload 16.9 GiB, which is the OOM.
++                        if os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC") == "1":
++                            _upb = self._policy_updates_per_batch()
++                            _will_be_last = (self.global_steps + _upb) >= total_policy_updates
++                            if self.config.trainer.save_freq > 0 and (
++                                _will_be_last or rollout_batch_idx % self.config.trainer.save_freq == 0
++                            ):
++                                with marked_timer("save_checkpoint", timing_raw, color="green"):
++                                    # name the checkpoint with the POST-update step so the
++                                    # global_step_N directories match the late-save numbering
++                                    # and resume_mode=auto stays compatible.
++                                    _gs = self.global_steps
++                                    self.global_steps = _gs + _upb
++                                    try:
++                                        print(f"[VESPO-CKPT] early save at step={self.global_steps} "
++                                              f"(rollout engine asleep, params resident)", flush=True)
++                                        self._save_checkpoint()
++                                    finally:
++                                        self.global_steps = _gs
++
+                         # update weights from trainer to rollout
+                         with marked_timer("update_weights", timing_raw, color="red"):
+                             self.checkpoint_manager.update_weights(self.global_steps)
+@@ -647,13 +682,62 @@ class ISReshapeTrainer(RayPPOTrainer):
+                     max_steps_duration=self.max_steps_duration,
+                     redundant_time=self.config.trainer.esi_redundant_time,
+                 )
+-                if self.config.trainer.save_freq > 0 and (
+-                    is_last_step or rollout_batch_idx % self.config.trainer.save_freq == 0 or esi_close_to_expiration
++                if (
++                    os.environ.get("VESPO_SAVE_BEFORE_WEIGHT_SYNC") != "1"
++                    and self.config.trainer.save_freq > 0
++                    and (
++                        is_last_step
++                        or rollout_batch_idx % self.config.trainer.save_freq == 0
++                        or esi_close_to_expiration
++                    )
+                 ):
+                     if esi_close_to_expiration:
+                         print("Force saving checkpoint: ESI instance expiration approaching.")
+                     with marked_timer("save_checkpoint", timing_raw, color="green"):
+-                        self._save_checkpoint()
++                        # VESPO_MEM_SNAPSHOT=1: dump a torch memory snapshot on ANY failure in the
++                        # save path. An earlier handler wrapped only buffer.param_data.resize_(),
++                        # but the observed OOM landed on a 594 MiB allocation later in checkpoint
++                        # writing, so it never fired. Wrap the whole block instead.
++                        if os.environ.get("VESPO_MEM_SNAPSHOT") == "1":
++                            try:
++                                import torch as _t
++                                _t.cuda.memory._record_memory_history(max_entries=200000)
++                            except Exception as _e:
++                                print(f"[VESPO-CKPT] record_memory_history failed: {_e}", flush=True)
++                        # Drain in-flight rollout requests before saving.
++                        #
++                        # NOTE: release_kv_cache_replicas() does NOT free GPU memory. Its engine-side
++                        # implementation is an empty stub with a "TODO: support true release of
++                        # kv_cache" (verl/workers/rollout/vllm_rollout/vllm_async_server.py:835-845),
++                        # so it only drains requests; the "kv released in 0.0s" below is a no-op
++                        # timing, not evidence of a release. Kept because draining before a save is
++                        # still correct, and so the pair is already wired if upstream implements it.
++                        #
++                        # What actually prevents the save-time OOM at megatron_utils.py:641 is the
++                        # permanent headroom from rollout.gpu_memory_utilization=0.60 -- see the long
++                        # comment in recipe/vespo/run/sync/vespo_paper_N_8.sh. Do NOT substitute
++                        # sleep_replicas()/wake_up_replicas() here: sleep frees the weights too and
++                        # wake_up_replicas() has zero callers anywhere in verl; using it wedged all
++                        # three runs on 2026-07-30 (save completed, iteration never finished).
++                        import time as _t
++                        _t0 = _t.time()
++                        self.checkpoint_manager.release_kv_cache_replicas()
++                        print(f"[VESPO-CKPT] step={self.global_steps} requests drained; saving", flush=True)
++                        try:
++                            self._save_checkpoint()
++                        except Exception:
++                            if os.environ.get('VESPO_MEM_SNAPSHOT') == '1':
++                                try:
++                                    import torch as _t
++                                    _pth = os.environ.get('VESPO_SNAPSHOT_DIR', '/tmp') + f'/oom_driver_step{self.global_steps}.pickle'
++                                    _t.cuda.memory._dump_snapshot(_pth)
++                                    print(f'[VESPO-CKPT] snapshot -> {_pth} (open at https://pytorch.org/memory_viz)', flush=True)
++                                except Exception as _e:
++                                    print(f'[VESPO-CKPT] snapshot dump failed: {_e}', flush=True)
++                            raise
++                        print(f"[VESPO-CKPT] step={self.global_steps} save done at {_t.time()-_t0:.1f}s", flush=True)
++                        self.checkpoint_manager.resume_kv_cache_replicas()
++                        print(f"[VESPO-CKPT] step={self.global_steps} save block total {_t.time()-_t0:.1f}s", flush=True)
+ 
+                 with marked_timer("stop_profile", timing_raw):
+                     next_step_profile = (

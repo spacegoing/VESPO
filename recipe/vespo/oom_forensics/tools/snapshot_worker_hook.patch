@@ -1,0 +1,48 @@
+diff --git a/verl/workers/engine/megatron/transformer_impl.py b/verl/workers/engine/megatron/transformer_impl.py
+index 92569825..7c15ae04 100644
+--- a/verl/workers/engine/megatron/transformer_impl.py
++++ b/verl/workers/engine/megatron/transformer_impl.py
+@@ -625,12 +625,37 @@ class MegatronEngine(BaseEngine):
+             global_step: Integer training step number for naming.
+             max_ckpt_to_keep: Maximum number of recent checkpoints to retain.
+         """
+-        origin_module_device = get_megatron_module_device(self.module)
+-        if self._is_offload_param or origin_module_device == "cpu":
+-            load_megatron_model_to_gpu(self.module, load_grad=True)
+-        self.checkpoint_mananager.save_checkpoint(
+-            local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
+-        )
++        # VESPO_MEM_SNAPSHOT=1: capture a torch memory snapshot in the WORKER process on any
++        # failure in the save path. This runs inside WorkerDict, which is where the model and
++        # optimizer actually live -- a hook in the driver (TaskRunner) records an empty
++        # allocator (segments: 0), which is what a previous attempt produced. Covers BOTH the
++        # param/grad reload and the checkpoint write, since the observed OOM lands on a 594 MiB
++        # allocation during serialization, not on the 6.75 GiB expert-buffer resize.
++        _vsnap = os.environ.get("VESPO_MEM_SNAPSHOT") == "1"
++        if _vsnap:
++            try:
++                torch.cuda.memory._record_memory_history(max_entries=200000)
++            except Exception as _e:
++                print(f"[VESPO-WSNAP] record_memory_history failed: {_e}", flush=True)
++        try:
++            origin_module_device = get_megatron_module_device(self.module)
++            if self._is_offload_param or origin_module_device == "cpu":
++                load_megatron_model_to_gpu(self.module, load_grad=True)
++            self.checkpoint_mananager.save_checkpoint(
++                local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
++            )
++        except Exception:
++            if _vsnap:
++                try:
++                    import torch.distributed as _d
++                    _r = _d.get_rank() if _d.is_initialized() else 0
++                    _p = f"{os.environ.get('VESPO_SNAPSHOT_DIR', '/tmp')}/oom_worker_rank{_r}_step{global_step}.pickle"
++                    torch.cuda.memory._dump_snapshot(_p)
++                    print(f"[VESPO-WSNAP] worker snapshot -> {_p} "
++                          f"(open at https://pytorch.org/memory_viz)", flush=True)
++                except Exception as _e:
++                    print(f"[VESPO-WSNAP] worker snapshot failed: {_e}", flush=True)
++            raise
+         torch.distributed.barrier()
+         if self._is_offload_param:
+             offload_megatron_model_to_cpu(self.module)
