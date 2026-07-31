@@ -1,0 +1,12 @@
+.git/
+checkpoints/
+wandb/
+outputs/
+tensorboard_log/
+logs/
+*.parquet
+**/__pycache__/
+*.pyc
+*.log
+refract_ops/
+migration_20260731/

@@ -1,0 +1,61 @@
+# VESPO custom image: official verl env image + migrated VESPO/verl source baked in.
+#
+# Base image registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2 ships the pinned
+# env only (torch 2.11.0+cu130, vllm 0.24.0, megatron-core 0.18.0, mbridge 0.15.1,
+# transformer_engine 2.16.1, ray 2.56.1, flash_attn 2.8.3) — verl itself is NOT
+# installed. We bake the migrated repo (branch migrate/verl-latest) as the verl
+# installation. Build context must be the repo root (see .dockerignore: .git excluded).
+#
+#   docker build -f docker/Dockerfile.vespo -t registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0728 .
+#   docker push registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-0728
+FROM registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vllm024.dev2
+
+# --no-deps: keep the image's pinned package set untouched; the repo provides
+# verl + recipe packages only. --no-build-isolation: use the image's setuptools
+# instead of fetching build deps from PyPI.
+COPY . /opt/VESPO
+RUN pip install --no-deps --no-build-isolation -e /opt/VESPO
+
+# Runtime deps missing from the base image (reward_function.py hard-imports math_verify).
+# Pulled from the tsinghua PyPI mirror (China box).
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple math-verify
+
+# nvidia-modelopt: NOT optional. megatron-bridge 0.5.2 imports it eagerly —
+#   megatron/bridge/__init__.py -> ... -> models/conversion/auto_bridge.py:35
+#   -> `from modelopt.torch.quantization.utils import is_quantized`
+# and verl reaches that chain from verl/workers/engine/megatron/transformer_impl.py:207
+# (`from verl.models.mcore.bridge import AutoBridge`) whenever megatron.use_mbridge=True,
+# which both VESPO run scripts set. Without it every actor worker dies in init_model with
+# `ModuleNotFoundError: No module named 'modelopt'` (observed 2026-07-29, job pt-00ip6gu0).
+#
+# --no-deps is REQUIRED: a plain `pip install nvidia-modelopt` resolves to
+#   PuLP, numpy 2.5.1, scipy, setuptools 81, nvidia-cudnn-cu13, nvidia-nccl-cu13
+# i.e. it would bump numpy across the 1.x/2.x boundary and swap the pinned cuDNN/NCCL out
+# from under torch 2.11 / vllm 0.24 / transformer_engine 2.16. Instead we add only the two
+# pure-python modules modelopt actually imports at module load (pulp via
+# modelopt/torch/opt/searcher.py, scipy via modelopt/torch/nas/algorithms.py), with scipy
+# pinned <1.17 so it stays numpy-1.x compatible.
+# Verified in-image afterwards: numpy 1.26.4, torch 2.11.0+cu130, vllm 0.24.0, TE import OK,
+# and the full `verl.models.mcore.bridge -> megatron.bridge -> modelopt` chain imports clean.
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --no-deps nvidia-modelopt pulp "scipy<1.17"
+
+# cupy: required by the NCCL checkpoint engine, which the fully-async recipe uses to push
+# weights from the trainer to the rollout replicas (async_training.checkpoint_engine.enable
+# is True in the composed yaml, on `dev` as well as here).
+# verl/checkpoint_engine/__init__.py imports each backend inside `try/except ImportError`, so
+# a missing cupy does not fail loudly at import — the "nccl" backend simply never lands in
+# CheckpointEngineRegistry, and the run dies much later with the misleading
+#   ValueError: Checkpoint engine nccl not registered
+# (observed on rldev job pt-5f1ehpli). The real cause is `import cupy as cp` at
+# verl/checkpoint_engine/nccl_checkpoint_engine.py:23.
+#
+# Version matters: cupy-cuda13x 14.x is built against numpy 2.x and aborts here with
+# "numpy.core.multiarray failed to import" against the image's pinned numpy 1.26.4.
+# 13.6.0 is the newest cuda13x wheel that still supports numpy 1.x. fastrlock is cupy's own
+# runtime dependency, added explicitly because of --no-deps.
+# Verified in-image: cupy 13.6.0, fastrlock 0.8.3, numpy 1.26.4, torch 2.11.0+cu130.
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        --no-deps "cupy-cuda13x==13.6.0" fastrlock
+
+WORKDIR /opt/VESPO

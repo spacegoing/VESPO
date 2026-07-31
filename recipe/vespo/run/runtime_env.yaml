@@ -1,0 +1,33 @@
+working_dir: ./
+excludes:
+  - "/.git/"
+  - "/checkpoints/"
+  # refract session: ops artifacts (confs, sco logs, multi-TiB checkpoint tree) and the
+  # migration analysis live inside the repo dir, so they must be kept out of the
+  # ray working-dir upload -- otherwise `ray job submit` tries to ship the checkpoints.
+  - "/refract_ops/"
+  - "/migration_20260731/"
+  - "/wandb/"
+  - "/outputs/"
+  - "/tensorboard_log/"
+  - "/.venv/"
+  - "/logs/"
+  - "/log/"
+  - "**/*.ckpt"
+  - "**/*.pt"
+  - "**/*.parquet"
+  - "/recipe/vespo/results/"
+  - "/build/"
+  - "**/__pycache__/"
+  - "**/*.pyc"
+  - "**/*.log"
+  - "**/*.txt"
+
+env_vars:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
+  CUDA_DEVICE_MAX_CONNECTIONS: "1"
+  VLLM_DISABLE_COMPILE_CACHE: "1"
+  TORCH_CUDA_ARCH_LIST: "9.0"
+  TORCHDYNAMO_DISABLE: "1"
+  RAY_LOG_TO_DRIVER: "1"
+  WANDB_API_KEY: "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"
