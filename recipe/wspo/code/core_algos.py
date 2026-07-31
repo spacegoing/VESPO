@@ -329,6 +329,13 @@ def compute_wspo_advantage(
         "wspo/n_groups": float(G),
         "wspo/n_g": float(int(n_g.min())),
         "wspo/frac_groups_below_half": float((p_g < 0.5).to(torch.float64).mean()),
+        # d-non-zero population. dtil_g == 0 => eps == 0 => the trajectory is
+        # unconditionally "clipped" while contributing no gradient; it is the
+        # (1 - f_dnz) floor of the calibration identity, and the reason cf_all is
+        # diluted. Trajectory-weighted (it multiplies per-traj clip fractions);
+        # n_dnz_groups is the group-level count alongside it.
+        "wspo/f_dnz": float((dtil_g[uid] > 0).to(torch.float64).mean()),
+        "wspo/n_dnz_groups": float(int((dtil_g > 0).sum())),
         "wspo/adv_abs_mean": float(adv_tau.abs().mean()),
     }
     if (sd := os.environ.get("WSPO_STATE_OUT", "")):
@@ -484,6 +491,8 @@ def compute_policy_loss_wspo(
             "wspo/drift_abs_mean": float(drift.abs().mean()),
             "wspo/adv_tau_mean": float(adv_tau.mean()),
             "wspo/delta_eff_mean": float((s_clipped - 1.0).mean()),
+            # the per-trajectory objective term itself, clip(s,1+/-eps)*A
+            "wspo/ell_tau_mean": float(ell_tau.mean()),
             "ppo_kl": float((-log_ratio * mask).sum() / mask.sum().clamp(min=1)),
         }
         for k, v in bands.get("diag", {}).items():
