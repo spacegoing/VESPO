@@ -90,6 +90,13 @@ actor_rollout_ref:
     # To use remove padding (thd)
     use_remove_padding: True
 
+    # Imported via import_external_libs() in HFModelConfig.__post_init__, which runs in every
+    # training worker process (engine_workers.init_model) before the actor/loss is built.
+    # This registers VESPO's custom policy losses (e.g. loss_mode=vespo) in the worker-side
+    # POLICY_LOSS_REGISTRY. It replaces the side-effect import that the VESPO fork used to
+    # carry in verl/experimental/fully_async_policy/megatron_worker.py (removed upstream).
+    external_lib: recipe.vespo.code.core_algos
+
 # Only then will the use of log probs be correct.
 # And it can be used in conjunction with other rollout_correction algorithms.
 algorithm:

@@ -31,6 +31,17 @@ from verl.trainer.ppo.utils import Role
 from verl.utils.device import auto_set_device
 from verl.utils.fs import copy_to_local
 
+# Import to register custom policy loss functions (vespo, etc.).
+# This import has side effects - it registers policy loss functions via decorators.
+# It covers the driver/TaskRunner/trainer/rollouter processes; training-worker
+# (DetachActorWorker) processes get the same registration via
+# actor_rollout_ref.model.external_lib in fully_async_ppo_megatron_trainer.yaml.
+try:
+    import recipe.vespo.code.core_algos  # noqa: F401
+except ImportError:
+    # If custom core_algos is not available, skip registration
+    pass
+
 
 @ray.remote(num_cpus=1)
 class FullyAsyncTaskRunner:
@@ -44,6 +55,21 @@ class FullyAsyncTaskRunner:
         self.shutdown_event = threading.Event()
 
     def run(self, config):
+        # Re-run the VESPO registry side-effect imports INSIDE the actor process.
+        #
+        # Not redundant with the module-level imports at the top of this file: the driver
+        # starts as `python -m verl.experimental.fully_async_policy.fully_async_main`, so
+        # this module is `__main__` and cloudpickle serialises FullyAsyncTaskRunner **by
+        # value** — the actor process never imports the module, so its top-level imports
+        # never execute and the registries come up empty here. (The colocate path hit
+        # exactly this as `ValueError: Unknown reward manager: prime_loop`, rldev job
+        # pt-xd0vrh2g.) Guarded so upstream-only runs are unaffected.
+        try:
+            import recipe.vespo.code.core_algos  # noqa: F401
+            import recipe.vespo.code.reward_loop_prime  # noqa: F401
+        except ImportError:
+            pass
+
         print("[ASYNC MAIN] Starting fully async PPO training...")
         self._initialize_components(config)
         self._run_training_loop()
