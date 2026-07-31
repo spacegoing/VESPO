@@ -178,6 +178,37 @@ W.pop_last_bands()
 chk("ENABLE=0 writes NOTHING (so the 5 non-dump arms are untouched)",
     len(glob.glob(os.path.join(dd2, "*.npz"))) == 0, got=len(glob.glob(os.path.join(dd2, "*.npz"))), want=0)
 
+print("13. ‼ diagnostics survive the driver->worker crossing ON A TENSOR (no shared-file hook)")
+os.environ["WSPO_TRAIN_BATCH_SIZE"]="2048"; os.environ["WSPO_MINI_BATCH"]="256"
+W._H_STATE = None
+advT, _ = W.compute_wspo_advantage(token_level_rewards=tlr, response_mask=mask, index=idx)
+epT, enT = W.pop_last_bands()
+driver_diag = W.last_diagnostics()
+vec = W.diag_vector(device=epT.device, dtype=epT.dtype, B=epT.shape[0])
+chk("vector shape is [B, K]", tuple(vec.shape) == (8, len(W._DIAG_KEYS)),
+    got=tuple(vec.shape), want=(8, len(W._DIAG_KEYS)))
+chk("every row identical (any micro-batch slice is valid)", bool((vec[0] == vec[-1]).all()))
+# simulate the worker: EMPTY module state, decode from a CHUNKED slice
+W._LAST_DIAG = {}
+sliced = vec[2:5]                      # what a micro-batch would receive
+dec = W.decode_diag(sliced)
+chk("decoded on a worker with an EMPTY _LAST_DIAG", len(dec) == len(W._DIAG_KEYS),
+    got=len(dec), want=len(W._DIAG_KEYS))
+for k in ("wspo/d_tilde_dom", "wspo/f_dnz", "wspo/groups_verified", "wspo/n_g"):
+    chk(f"{k} survives the crossing", abs(dec[k] - driver_diag[k]) < 1e-6,
+        got=dec.get(k), want=driver_diag.get(k))
+# and it reaches the LOSS metrics, which are what wandb sees
+W.set_worker_bands(epT, enT, diag=dec)
+_, mT = W.compute_policy_loss_wspo(old_log_prob=torch.zeros(8, L), log_prob=torch.zeros(8, L),
+                                   advantages=advT, response_mask=mask.bool(),
+                                   loss_agg_mode="seq-mean-token-mean", config=cfg)
+chk("d_tilde_dom + f_dnz land in the LOSS metric dict (-> actor/wspo/* in wandb)",
+    "wspo/d_tilde_dom" in mT and "wspo/f_dnz" in mT,
+    got=[k for k in ("wspo/d_tilde_dom","wspo/f_dnz","wspo/groups_verified") if k in mT])
+# NEGATIVE CONTROL: no tensor -> empty, not a crash and not stale values
+chk("NEGATIVE CONTROL: absent tensor decodes to {} (no crash, no stale)",
+    W.decode_diag(None) == {}, got=W.decode_diag(None))
+
 print("12. P7/Q-era restorations: f_dnz / n_dnz_groups / ell_tau_mean")
 os.environ["WSPO_QFLOOR"] = "1"; W._H_STATE = None
 advF, _ = W.compute_wspo_advantage(token_level_rewards=tlr, response_mask=mask, index=idx)

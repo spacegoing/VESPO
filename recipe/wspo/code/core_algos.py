@@ -97,6 +97,36 @@ _TRAJ_META: dict = {}
 # overwrite it. Consumed on read, so a failed step cannot leak into the next shard.
 _TRAJ_EXTRA: dict = {}
 
+# ‼ EXPLICIT, ORDERED. The worker decodes the diagnostics vector against this same
+# constant; it cannot sort a dict it never built (its _LAST_DIAG is empty by
+# construction -- that is the whole reason the vector exists). Append only; never
+# reorder, or old shards/runs decode against the wrong names.
+_DIAG_KEYS: tuple = (
+    "wspo/d_tilde_dom", "wspo/d_hat_dom", "wspo/R_maxres_dom", "wspo/c_tau_mean",
+    "wspo/eps_tau_pos_mean", "wspo/eps_tau_neg_mean", "wspo/p_g_mean",
+    "wspo/d_tilde_g_mean", "wspo/groups_verified", "wspo/groups_contiguous",
+    "wspo/n_g_expected", "wspo/batch_B", "wspo/batch_B_expected",
+    "wspo/batch_complete", "wspo/n_groups", "wspo/n_g",
+    "wspo/frac_groups_below_half", "wspo/f_dnz", "wspo/n_dnz_groups",
+    "wspo/adv_abs_mean",
+)
+
+
+def diag_vector(device, dtype, B: int):
+    """[B, K] copy of the last diagnostics, for the ride to the workers."""
+    import torch as _t
+    row = _t.tensor([float(_LAST_DIAG.get(k, float('nan'))) for k in _DIAG_KEYS],
+                    device=device, dtype=dtype)
+    return row.unsqueeze(0).expand(B, -1).contiguous()
+
+
+def decode_diag(vec) -> dict:
+    """Worker-side: any row carries the full set."""
+    if vec is None or vec.numel() == 0:
+        return {}
+    r = vec[0] if vec.dim() > 1 else vec
+    return {k: float(r[i]) for i, k in enumerate(_DIAG_KEYS) if i < r.numel()}
+
 
 def set_traj_extra(**kw) -> None:
     """Trainer-side: per-trajectory quantities that exist only earlier in the step."""

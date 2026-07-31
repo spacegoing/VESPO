@@ -100,9 +100,14 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
             # stack converts before the loss, and TensorDict has no meta_info.
             # Never raise for an observability field: the diagnostics live in the
             # dump shard regardless, and the loss must not die for them.
-            diag=(getattr(data, "meta_info", None) or {}).get("wspo_diag", {})
-            if isinstance(getattr(data, "meta_info", None), dict)
-            else {},
+            # decoded from the batch tensor, not meta_info: `data` here is a
+            # TensorDict and has no meta_info.
+            # `in` and `[]` only: exactly the operations the band read already
+            # proves on this object. .get() is probably fine -- "probably fine"
+            # on this boundary is what killed six arms on 2026-07-30.
+            diag=recipe.wspo.code.core_algos.decode_diag(
+                data["wspo_diag"] if "wspo_diag" in data else None
+            ),
         )
 
     fields = ["response_mask", "old_log_probs", "advantages"]

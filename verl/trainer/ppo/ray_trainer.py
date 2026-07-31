@@ -310,7 +310,13 @@ def compute_advantage(
             # Diagnostics are computed DRIVER-side; the worker's module global is a
             # different process and would read empty. meta_info survives select/
             # slice/chunk (protocol.py:673,719,900), so it reaches the loss.
-            data.meta_info["wspo_diag"] = _wspo_ca.last_diagnostics()
+            # meta_info does NOT survive to the loss: the engine converts
+            # DataProto -> TensorDict, which has no meta_info (this killed six arms
+            # on 2026-07-30). Batch TENSORS do survive, so the diagnostics ride as
+            # one [B, K] tensor -- the same channel the bands use.
+            data.batch["wspo_diag"] = _wspo_ca.diag_vector(
+                device=_eps_pos.device, dtype=_eps_pos.dtype, B=_eps_pos.shape[0]
+            )
     return data
 
 
