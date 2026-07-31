@@ -82,13 +82,17 @@ class PolicyLossConfig(BaseConfig):
     The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
 
     Args:
-        loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg'.
+        loss_mode (str): Loss function mode. Options: 'vanilla', 'clip-cov', 'kl-cov', 'gpg', 'vespo'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
+        vespo (dict): Parameters of the VESPO gamma-IS loss (loss_mode='vespo'), read by
+            recipe/vespo/code/core_algos.py: k_pos, lambda_pos, k_neg, lambda_neg. A plain
+            dict, so the recipe can add knobs without touching this dataclass; empty (and
+            therefore inert) for every other loss mode.
     """
 
     loss_mode: str = "vanilla"
@@ -98,6 +102,7 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
+    vespo: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
