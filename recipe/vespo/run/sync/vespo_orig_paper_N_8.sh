@@ -62,11 +62,32 @@ export NCCL_ASYNC_ERROR_HANDLING=1
 #    shrinks the error bar. The paper's metric is verl's `mean@k` (a bare key -- NOT
 #    `best@k`, which is best-of-k and systematically optimistic).
 #
-# 5. trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-188} (NEW -- previously unbounded).
+# 5. trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-24} (NEW -- previously unbounded).
 #    main.tex:1363 "Each run executes 1,500 gradient steps"; main.tex:1378 a rollout batch is
-#    split into N=8 mini-batches, each one gradient step. total_training_steps is in
-#    ROLLOUT-BATCH units here, so 1500/8 = 187.5 -> 188 batches = 1504 gradient steps.
-#    Without it, total_epochs=1 over the 100x-repeated dapo_math runs 874 batches (4.7x).
+#    split into N=8 mini-batches, each one gradient step. So the target is 1500/8 = 187.5 -> 188
+#    rollout batches. The value here is 24, NOT 188 -- read on, this is a trainer bug, measured.
+#
+#    recipe/vespo/code/trainer.py:103-114 computes
+#        num_mini_batches         = (train_batch_size * rollout_n) // ppo_mini_batch_size
+#                                 = (2048 * 8) // 256 = 64
+#        policy_updates_per_batch = ppo_epochs * num_mini_batches = 64
+#        total_policy_updates     = total_training_steps * policy_updates_per_batch
+#    but ppo_mini_batch_size is in PROMPT units on the driver -- the worker multiplies it by
+#    rollout.n before splitting (256 prompts -> 2048 sequences), so a rollout batch really holds
+#    train_batch_size / ppo_mini_batch_size = 2048/256 = 8 optimizer steps. That 8 is this
+#    script's own N, the N_8 in EXP_NAME, and the paper's N. The trainer's 64 is wrong by exactly
+#    rollout.n.
+#
+#    OBSERVED on job pt-c0eqi5nx, not deduced: verl printed "Total training steps: 188", the tqdm
+#    bar then read "1/12032", and rollout batch 0 emitted update_idx 0..7 / global_step 1..8 --
+#    eight updates, not sixty-four.
+#
+#    is_last_step is `global_steps >= total_policy_updates` and global_steps advances 8 per batch,
+#    so total_training_steps=188 would run 12032/8 = 1504 batches (capped by the 874-batch
+#    dataloader) = 4.65x the paper. Pre-dividing by rollout.n fixes it: batches = TTS * 8.
+#        TTS=23 -> 184 batches -> 1472 gradient steps (-1.9% vs 1500)
+#        TTS=24 -> 192 batches -> 1536 gradient steps (+2.4%)   <- chosen; 188/8 = 23.5 is not an integer
+#    Set TOTAL_TRAINING_STEPS=188 to reproduce the un-corrected 4.65x schedule.
 #
 # 6. test_freq 4 -> ${TEST_FREQ:-4} (same value; env-overridable) and
 #    save_freq 1 -> ${SAVE_FREQ:-${TEST_FREQ:-4}}, plus +trainer.max_ckpt_to_keep=3.
@@ -358,6 +379,6 @@ ray job submit --no-wait \
     trainer.save_freq=${SAVE_FREQ:-${TEST_FREQ:-4}} \
     +trainer.max_ckpt_to_keep=3 \
     trainer.test_freq=${TEST_FREQ:-4} \
-    trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-188} \
+    trainer.total_training_steps=${TOTAL_TRAINING_STEPS:-24} \
     trainer.total_epochs=1 \
     trainer.balance_batch=False 2>&1
