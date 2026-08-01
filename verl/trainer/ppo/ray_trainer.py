@@ -793,9 +793,37 @@ class RayPPOTrainer:
                 "reward_extra_infos_dict": reward_extra_infos_dict,
             }
         data_sources = np.concatenate(data_source_lst, axis=0)
-        return self._val_metrics_update(data_sources, sample_uids, reward_extra_infos_dict, sample_turns)
+        return self._val_metrics_update(
+            data_sources,
+            sample_uids,
+            reward_extra_infos_dict,
+            sample_turns,
+            all_tool_call_counts,
+            all_total_tool_calls,
+        )
 
-    def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
+    def _val_metrics_update(
+        self,
+        data_sources,
+        sample_uids,
+        reward_extra_infos_dict,
+        sample_turns,
+        # CRASH FIX (2026-08-01, job pt-c0eqi5nx). These two names are locals of _validate()
+        # (:663-664) but were read here as if in scope, so EVERY validation died at :824 with
+        #     NameError: name 'all_tool_call_counts' is not defined
+        # Introduced by VESPO commit 057a38f0, which is NOT in upstream verl -- upstream at the
+        # fork point e1cd47b8 has zero occurrences of the name in this file. There is no config
+        # escape: the only path that skips this method is _validate(merged=True), and nothing
+        # ever passes merged=True.
+        # Defaults are empty, so the OTHER caller (_merge_validation_results, :908) keeps its
+        # 4-argument form and its behaviour. For this workload both lists are empty anyway
+        # (single-turn math, no tools), so the guarded block is skipped and not one reported
+        # metric changes. This restores execution; it does not alter any number.
+        all_tool_call_counts=None,
+        all_total_tool_calls=None,
+    ):
+        all_tool_call_counts = [] if all_tool_call_counts is None else all_tool_call_counts
+        all_total_tool_calls = [] if all_total_tool_calls is None else all_total_tool_calls
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
