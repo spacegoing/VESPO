@@ -83,19 +83,21 @@ def e0_trainer_identity(config=None) -> None:
         mode = config.trainer.get("v1", {}).get("trainer_mode", None) if use_v1 else None
     except Exception:
         pass
+    # Report the trainer that will ACTUALLY run, not merely the last one inspected -- reporting
+    # the wrong one is the exact confusion this probe exists to prevent.
+    selected = ("verl.trainer.ppo.v1.trainer_base", "PPOTrainer") if use_v1 is not False \
+        else ("verl.trainer.ppo.ray_trainer", "RayPPOTrainer")
+    hooked = None
     try:
         import inspect
 
-        for fqn in ("verl.trainer.ppo.v1.trainer_base", "verl.trainer.ppo.ray_trainer"):
-            m = __import__(fqn, fromlist=["x"])
-            for name in ("PPOTrainer", "RayPPOTrainer"):
-                t = getattr(m, name, None)
-                if t is not None and "metric_expander" in inspect.getsource(t.fit):
-                    cls = f"{name}.fit HOOKED"
-    except Exception:
-        pass
-    _say("E0", f"use_v1={use_v1} v1.trainer_mode={mode} hooked={cls} "
-               f"=> the expander fires on whichever fit() runs (both are patched)")
+        mod = __import__(selected[0], fromlist=["x"])
+        cls_obj = getattr(mod, selected[1], None)
+        hooked = cls_obj is not None and "metric_expander" in inspect.getsource(cls_obj.fit)
+    except Exception as e:  # pragma: no cover
+        hooked = f"unknown ({e})"
+    _say("E0", f"use_v1={use_v1} v1.trainer_mode={mode} selected_trainer={selected[1]} "
+               f"hook_present_in_selected={hooked} => expander will fire: {hooked is True}")
 
 
 # ---------------------------------------------------------------- E1: registration reach
