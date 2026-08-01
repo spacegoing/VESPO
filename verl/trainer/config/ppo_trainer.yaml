@@ -133,6 +133,12 @@ algorithm:
 # config for the trainer
 trainer:
 
+  # Name of a registered metric expander (verl.trainer.ppo.metric_expander), or null.
+  # null keeps the default one-log-point-per-rollout-batch behaviour. A recipe can register an
+  # expander to log at a finer granularity -- e.g. one point per policy update -- without
+  # overriding fit().
+  metric_expander: null
+
   # Whether to balance batch sizes across distributed workers
   balance_batch: True
 

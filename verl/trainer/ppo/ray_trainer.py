@@ -41,6 +41,7 @@ from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
+from verl.trainer.ppo.metric_expander import get_metric_expander
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -1442,6 +1443,7 @@ class RayPPOTrainer:
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
                 metrics = {}
+                raw_actor_metrics: dict = {}  # per-optimizer-step values, for trainer.metric_expander
                 timing_raw = {}
 
                 with marked_timer("start_profile", timing_raw):
@@ -1690,6 +1692,16 @@ class RayPPOTrainer:
                         with marked_timer("update_weights", timing_raw, color="red"):
                             self.checkpoint_manager.update_weights(self.global_steps)
 
+                        # Keep a copy of the per-optimizer-step values before reduce_metrics
+                        # means them away; a metric expander (trainer.metric_expander) may want
+                        # to log them individually. reduce_metrics mutates its argument, hence
+                        # the copy. Cheap: a few dozen short lists of floats per batch.
+                        raw_actor_metrics.update(
+                            {
+                                k: (list(v) if isinstance(v, list) else v)
+                                for k, v in actor_output.meta_info["metrics"].items()
+                            }
+                        )
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
@@ -1763,7 +1775,17 @@ class RayPPOTrainer:
                 )
 
                 # TODO: make a canonical logger that supports various backend
-                logger.log(data=metrics, step=self.global_steps)
+                # A metric expander turns this batch's single log point into several -- e.g. one
+                # per policy update -- without any recipe having to override fit(). Unset by
+                # default, in which case this is exactly the single call it always was.
+                metric_expander = get_metric_expander(self.config.trainer.get("metric_expander", None))
+                if metric_expander is None:
+                    logger.log(data=metrics, step=self.global_steps)
+                else:
+                    for sub_step, sub_data in metric_expander(
+                        metrics, raw_actor_metrics, config=self.config, step=self.global_steps
+                    ):
+                        logger.log(data=sub_data, step=sub_step)
 
                 progress_bar.update(1)
                 self.global_steps += 1

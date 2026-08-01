@@ -82,6 +82,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.fs import copy_to_local
 from verl.utils.import_utils import load_extern_type
+from verl.trainer.ppo.metric_expander import get_metric_expander
 from verl.utils.metric import reduce_metrics
 from verl.utils.py_functional import rename_dict
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
@@ -489,7 +490,21 @@ class PPOTrainer(ABC):
             tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
-            self.logger.log(data=metrics, step=self.global_steps)
+            # A metric expander turns this step's single log point into several -- e.g. one per
+            # policy update -- without any recipe having to override fit(). Unset by default, in
+            # which case this is exactly the single call it always was.
+            metric_expander = get_metric_expander(self.config.trainer.get("metric_expander", None))
+            if metric_expander is None:
+                self.logger.log(data=metrics, step=self.global_steps)
+            else:
+                for sub_step, sub_data in metric_expander(
+                    metrics,
+                    getattr(self, "_raw_actor_metrics", {}),
+                    config=self.config,
+                    step=self.global_steps,
+                ):
+                    self.logger.log(data=sub_data, step=sub_step)
+            self._raw_actor_metrics = {}
             if dapo_filtered_reward_counts:
                 self.dapo_filtered_reward_logger.log(
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
@@ -1712,6 +1727,10 @@ class PPOTrainer(ABC):
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
+        # Keep the per-optimizer-step values before reduce_metrics means them away; a metric
+        # expander (trainer.metric_expander) may want to log them individually. reduce_metrics
+        # mutates its argument, hence the copy.
+        self._raw_actor_metrics = {k: (list(v) if isinstance(v, list) else v) for k, v in output.items()}
         actor_metrics = reduce_metrics(output)
         metrics.update(actor_metrics)
 
