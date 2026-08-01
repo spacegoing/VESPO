@@ -89,6 +89,10 @@ class PolicyLossConfig(BaseConfig):
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
+        extra (dict): Free-form parameters for a policy loss registered by a recipe via
+            ``register_policy_loss``. BaseConfig rejects unknown keys, so without an escape
+            hatch every custom loss needs its own field added here; one shared dict keeps the
+            dataclass stable. Empty, and therefore inert, for every built-in loss_mode.
     """
 
     loss_mode: str = "vanilla"
@@ -98,6 +102,7 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
