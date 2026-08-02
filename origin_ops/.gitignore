@@ -1,0 +1,10 @@
+# Run outputs and third-party blobs — never commit these.
+# checkpoints/ is ~398 GiB per save; logs_sco/ holds multi-MB pod logs with binary blobs;
+# tree/ is a git worktree of THIS repo (its own branch, not content); tiktoken_cache/ is a
+# re-downloadable 3.6 MB vocab blob (see reports/origin_stack_run.html section 5.3 for how to
+# regenerate it through the proxy).
+checkpoints/
+logs_sco/
+tree/
+tiktoken_cache/
+probe/__pycache__/

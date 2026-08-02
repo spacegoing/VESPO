@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VESPO origin-stack reproduction — submission, call stack, and file map</title>
+<link rel="stylesheet" href="notes.css">
+<script src="notes.js"></script>
+<script id="MathJax-script" async
+  src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  .paths td:first-child { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.86em; }
+  .role { color:#555; }
+  .ok   { color:#0a7d2c; font-weight:600; }
+  .bad  { color:#b00020; font-weight:600; }
+  .warn { color:#a35c00; font-weight:600; }
+  .layer { border-left:3px solid #c9d3e0; padding-left:1rem; margin:0.6rem 0; }
+  code.path { word-break: break-all; }
+</style>
+</head>
+<body>
+
+<h1>VESPO origin-stack reproduction</h1>
+<p class="subtitle">Submission, run-script call stack, and the absolute path of every artifact —
+job <code>pt-p0f9jamv</code>, 8&nbsp;&times;&nbsp;8 H200 on <code>rldev</code>.
+Written 2026-08-02, run in progress.</p>
+
+<h2>1. What this run is, in plain words</h2>
+
+<p>Every other reproduction in this project takes VESPO's algorithm and <em>ports</em> it onto a
+current version of verl. Those ported runs level off on MATH-500 around 73&ndash;74 while the paper
+reports 84.8, and there was no way to tell whether that gap came from the port or from the recipe
+itself.</p>
+
+<p>This run removes the port from the equation. It takes VESPO's own published tree at its latest
+<code>main</code> commit and runs it on the verl base image that the code was written against, so
+the only things that differ from the reference curve are <strong>the code</strong> and
+<strong>the image</strong>. If it plateaus in the same place, that is a fact about the recipe. If it
+does not, the port is implicated.</p>
+
+<table>
+<tr><th>Item</th><th>Value</th></tr>
+<tr><td>VESPO commit</td><td><code>aa1f3045</code> (2026-02-12) &mdash; <code>origin/main</code> HEAD</td></tr>
+<tr><td>Fork point from verl</td><td><code>e1cd47b8</code> (2026-01-09)</td></tr>
+<tr><td>sco job</td><td><code>pt-p0f9jamv</code> / <code>lichang-vespo-orig-n8-valn32-0801c</code></td></tr>
+<tr><td>ray job</td><td><code>raysubmit_XWZ1ibFSwfgqtcTK</code></td></tr>
+<tr><td>wandb</td><td><a href="https://wandb.ai/yarenzhang-carleton-university/vespo_experiments/runs/lfwourin">yarenzhang-carleton-university / vespo_experiments / <code>lfwourin</code></a></td></tr>
+<tr><td>Experiment name</td><td><code>vespo_disabled_math_dapo_math_qwen3-30b-a3b_2.0_3.0_3.0_2.0_N_8_orig_valn32_origstack_valfix</code></td></tr>
+<tr><td>Schedule</td><td>192 rollout batches = 1536 gradient steps (paper: &ldquo;1,500 gradient steps&rdquo;)</td></tr>
+<tr><td>Status at writing</td><td>step 313/1536 (20&nbsp;%), batch 39, 10.6&nbsp;h elapsed, <span class="ok">0 OOMs</span></td></tr>
+</table>
+
+<h2>2. The call stack, top to bottom</h2>
+
+<p>Six layers sit between the shell command and the training loop. Every layer except the
+<code>sco</code> CLI itself is a copy that lives under this run's own directory, so nothing here
+shares state with the other agents' trees.</p>
+
+<div class="mermaid">
+graph TD
+  A["submit.sh &lt;conf&gt; --submit"] --> B["sco_submit_pi.sh<br/>builds the sco command"]
+  B --> C["sco acp jobs create<br/>8 pods on rldev"]
+  C --> D["COMMAND, in every pod:<br/>ray_bootstrap_follow_v3.sh"]
+  D -->|"master pod"| E["ray start --head<br/>wait for 8x8 GPUs"]
+  D -->|"worker pods"| F["ray start --address=head:6379<br/>then sleep inf"]
+  E --> G["vespo_orig_paper_N_8.sh<br/>the launcher"]
+  G --> H["ray job submit --no-wait<br/>--working-dir origin_ops/tree"]
+  H --> I["python3 -m recipe.vespo.code.main_ppo<br/>96 hydra overrides"]
+  I --> J["ISReshapeTrainer.fit()"]
+  D -->|"after submit"| K["ray job logs --follow<br/>block until terminal status"]
+</div>
+
+<h3>Layer by layer</h3>
+
+<div class="layer">
+<p><strong>1. <code class="path">origin_ops/submit.sh</code></strong> &mdash; a thin wrapper. Resolves
+the conf path and execs the submitter. Without <code>--submit</code> it dry-runs and prints the
+resolved <code>sco</code> command; that is the default, deliberately.</p>
+</div>
+
+<div class="layer">
+<p><strong>2. <code class="path">origin_ops/sco_submit_pi.sh</code></strong> &mdash; reads the conf's
+key=value pairs and assembles <code>sco acp jobs create</code>. It carries the accumulated
+platform lore: the job name must not contain <code>vllm</code>/<code>ray</code>/&hellip;, at most four
+<code>--worker-spec</code> varieties are accepted, <code>--env</code> values are
+<code>K:V</code> comma-separated and so may contain neither commas nor colons.</p>
+</div>
+
+<div class="layer">
+<p><strong>3. <code class="path">origin_ops/confs/vespo_orig_n8_valn32.conf</code></strong> &mdash;
+the whole submission in one file: image, 8 nodes, the pinned worker specs, and the environment that
+parameterises the launcher (<code>VAL_N=32</code>, <code>TEST_FREQ=4</code>,
+<code>TOTAL_TRAINING_STEPS=24</code>, <code>GPU_MEM_UTIL=0.80</code>,
+<code>EXP_SUFFIX=_origstack_valfix</code>, <code>TIKTOKEN_RS_CACHE_DIR</code>,
+<code>WANDB_API_KEY</code>).</p>
+</div>
+
+<div class="layer">
+<p><strong>4. <code class="path">origin_ops/ray_bootstrap_follow_v3.sh</code></strong> &mdash; runs in
+<em>all eight pods</em>. The master starts the ray head and blocks until all
+<span>$8 \times 8 = 64$</span> GPUs have joined; workers join and idle.</p>
+<p>Its real job is to <strong>not exit early</strong>. VESPO's launcher submits with
+<code>ray job submit --no-wait</code>, which returns in seconds. Version&nbsp;1 of this script then
+fell off the end, the pod's command exited 0, and sco declared the job SUCCEEDED and tore down
+eight nodes about thirty seconds into training. So v3 extracts the <code>raysubmit_*</code> id,
+streams the driver log into the pod's stdout (which is what lands in the PFS log file), and waits
+for a terminal ray status before exiting with a matching code. The v3 fix over v2 is a
+case-insensitive status match &mdash; <code>ray job status</code> prints
+<em>lowercase</em> <code>succeeded</code>, and v2 grepped uppercase, so every successful run was
+reported FAILED.</p>
+</div>
+
+<div class="layer">
+<p><strong>5. <code class="path">origin_ops/tree/recipe/vespo/run/sync/vespo_orig_paper_N_8.sh</code></strong>
+&mdash; the launcher, and the only file in the tree whose <em>content</em> is protocol rather than
+algorithm. It is <code>vespo_N_8.sh</code> with real paths and the paper's protocol; every delta is
+justified in its own header. It also copies <code>runtime_env.yaml</code> to a temp file and injects
+<code>WANDB_API_KEY</code> from the pod environment, so the tracked file stays untouched.</p>
+</div>
+
+<div class="layer">
+<p><strong>6. <code>ray job submit --working-dir origin_ops/tree</code></strong> &mdash; ray uploads a
+snapshot of the worktree and puts it <em>ahead</em> of the image's <code>/opt/VESPO_origin</code> on
+<code>sys.path</code>. <strong>The code that executes is the worktree, not the image.</strong>
+Confirmed in the log: workers import from
+<code>/tmp/ray/session_&hellip;/runtime_resources/working_dir_files/_ray_pkg_3b23f624947388b6/</code>.
+The image supplies only the pinned environment.</p>
+</div>
+
+<h2>3. Absolute paths &mdash; everything this run touches</h2>
+
+<h3>3.1 Operations directory</h3>
+<p>Root: <code class="path">/mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/</code>.
+Paths below are relative to that root; prefix it to get the absolute path.</p>
+
+<table class="paths">
+<tr><th>Path</th><th>Role</th></tr>
+<tr><td>Dockerfile.vespo-orig</td><td class="role">Image recipe + the base-tag choice and dependency audit, in comments</td></tr>
+<tr><td>confs/vespo_orig_n8_valn32.conf</td><td class="role">The submission</td></tr>
+<tr><td>submit.sh</td><td class="role">Dry-run / submit wrapper</td></tr>
+<tr><td>sco_submit_pi.sh</td><td class="role">Builds the <code>sco acp jobs create</code> call</td></tr>
+<tr><td>ray_bootstrap_follow_v3.sh</td><td class="role">Per-pod ray bootstrap + driver-log follower</td></tr>
+<tr><td>tree/</td><td class="role">git worktree, branch <code>orig/paper-protocol-0801-valfix</code> &mdash; <strong>the code that runs</strong></td></tr>
+<tr><td>logs_sco/lichang-vespo-orig-n8-valn32-0801c.r0.log</td><td class="role">Master-pod log; the run's primary record</td></tr>
+<tr><td>checkpoints/vespo_experiments/&lt;exp&gt;/global_step_N/</td><td class="role">398 GiB each, 3 retained</td></tr>
+<tr><td>tiktoken_cache/fb374d419588a4632f3f557e76b4b70aebbca790</td><td class="role">Pre-fetched harmony vocab, 3.6 MB (see &sect;5.3)</td></tr>
+<tr><td>wd_status.sh</td><td class="role">Watchdog evidence bundle</td></tr>
+<tr><td>tools/ckpt_janitor.py</td><td class="role">Bounds checkpoint disk (<code>max_ckpt_to_keep</code> is not honoured here)</td></tr>
+<tr><td>tools/method_diff.py</td><td class="role">Diffs an overriding method against the upstream method it replaces</td></tr>
+<tr><td>compare_curves.py</td><td class="role">Stitches resumed segments and compares against the reference curve</td></tr>
+<tr><td>probe/gold_audit.py</td><td class="role">Measures the unwinnable fraction of each benchmark</td></tr>
+<tr><td>probe/gold_fix_test.py</td><td class="role">Shows <code>$...$</code>-wrapping the gold removes it</td></tr>
+<tr><td>probe/valfix_test.py</td><td class="role">Proves the validation fix changes no metric</td></tr>
+<tr><td>README.md</td><td class="role">Setup and rationale</td></tr>
+<tr><td>DEVNOTE.md</td><td class="role">Trial register, decisions D1&ndash;D8, findings F1&ndash;F4</td></tr>
+<tr><td>reports/origin_stack_run.html</td><td class="role">This document</td></tr>
+</table>
+
+<h3>3.2 Inputs, outside the ops directory</h3>
+<table class="paths">
+<tr><th>Absolute path</th><th>Role</th></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/models/Qwen3-30B-A3B-Base</td><td class="role">Policy init</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/dapo_math/train.parquet</td><td class="role">Train, 1,790,900 rows</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/math500/test.parquet</td><td class="role">Val, 500</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/amc23/test.parquet</td><td class="role">Val, 40</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/aime_2024/test.parquet</td><td class="role">Val, 30</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/aime25/test.parquet</td><td class="role">Val, 30</td></tr>
+<tr><td>/mnt/public_02/lichang93/jd_b200/datasets/vespo_filtered/FILTER_MANIFEST.json</td><td class="role">Records the offline prompt-length filter</td></tr>
+</table>
+
+<h3>3.3 Key files inside the running tree</h3>
+<p>Prefix: <code class="path">/mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/tree/</code></p>
+<table class="paths">
+<tr><th>Path</th><th>Role</th></tr>
+<tr><td>recipe/vespo/run/sync/vespo_orig_paper_N_8.sh</td><td class="role"><span class="warn">NEW</span> the launcher</td></tr>
+<tr><td>recipe/vespo/run/sync/vespo_N_8.sh</td><td class="role">VESPO's original, untouched, for diffing</td></tr>
+<tr><td>recipe/vespo/run/runtime_env.yaml</td><td class="role">ray env; wandb key injected into a temp copy at run time</td></tr>
+<tr><td>recipe/vespo/code/main_ppo.py</td><td class="role">Driver entrypoint</td></tr>
+<tr><td>recipe/vespo/code/trainer.py</td><td class="role"><code>ISReshapeTrainer.fit()</code> &mdash; validate at :381, save at :395</td></tr>
+<tr><td>recipe/vespo/code/core_algos.py</td><td class="role">The VESPO gamma-IS policy loss</td></tr>
+<tr><td>recipe/vespo/code/megatron_workers.py</td><td class="role"><code>ISReshapeMegatronActorRolloutRefWorker</code></td></tr>
+<tr><td>recipe/vespo/code/reward_function.py</td><td class="role">math-verify grader; <code>parse(gold)</code> at :97 (see &sect;5.1)</td></tr>
+<tr><td>recipe/vespo/code/reward_loop_prime.py</td><td class="role"><code>prime_loop</code> reward manager</td></tr>
+<tr><td>verl/trainer/ppo/ray_trainer.py</td><td class="role"><span class="warn">MODIFIED</span> validation crash fix (&sect;5.2)</td></tr>
+<tr><td>verl/experimental/agent_loop/agent_loop.py</td><td class="role">:938 wake / :951 sleep &mdash; why util 0.80 is safe here</td></tr>
+</table>
+
+<h2>4. Docker &mdash; images and Dockerfiles</h2>
+
+<h3>4.1 The image this job runs</h3>
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Tag</td><td><code>registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-orig-0801</code></td></tr>
+<tr><td>Local image id</td><td><code>sha256:35780ea19dc8ea846022709638c7045455f8a438f8160145e27e2ecc8c48e0cb</code></td></tr>
+<tr><td>Registry config digest</td><td><code>sha256:a9dd066382251c936fffc659180180c77d8827ec8bbc7930c06f4eabbbce1c71</code></td></tr>
+<tr><td>Manifest</td><td><code>application/vnd.docker.distribution.manifest.v2+json</code>, 41 layers, 14.16 GB compressed</td></tr>
+<tr><td>Dockerfile</td><td><code class="path">/mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/Dockerfile.vespo-orig</code></td></tr>
+<tr><td>Build context</td><td><code class="path">/mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/tree</code></td></tr>
+</table>
+
+<h3>4.2 The base image, and why this tag</h3>
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Tag</td><td><code>verlai/verl:vllm012.latest</code> (Docker Hub, published 2025-12-29)</td></tr>
+<tr><td>Local image id</td><td><code>sha256:9576682f85ca36f4ef719efccc5a5deb4d0b6f66f06fc14f43fdfed0749fbf5d</code></td></tr>
+</table>
+
+<p>Three reasons converge on this tag, and the third is decisive:</p>
+<ol>
+<li>It is the newest stable <code>latest</code> published <em>before</em> the fork point
+<code>e1cd47b8</code> (2026-01-09).</li>
+<li>It is the tag <code>origin/main</code>'s own <code>docker/README.md</code> names for the vLLM
+family. (<code>install.rst</code> in the same tree names the older <code>vllm011.latest</code>;
+<code>docker/README.md</code> is the newer of the two documents.)</li>
+<li>It satisfies the tree's own pin. <code>setup.py</code> declares
+<code>VLLM_REQUIRES = ["vllm&gt;=0.8.5,&lt;=0.12.0"]</code>, and this image ships vllm
+<strong>0.12.0</strong> &mdash; exactly at the ceiling. The tag closest to VESPO's HEAD date,
+<code>vllm015.dev</code> (2026-02-06), would <em>violate</em> that pin. Choosing by dependency
+rather than by date is what makes this the right image.</li>
+</ol>
+
+<p>Verified inside the image rather than assumed: Python 3.12.12, torch 2.9.0+cu129, CUDA 12.9,
+vllm 0.12.0, megatron-core 0.15.0, mbridge 0.15.1, transformer_engine 2.10.0, flash_attn 2.8.1,
+ray 2.52.1, numpy 1.26.4, plus deep_ep 1.0.0, apex and liger_kernel 0.6.4 (the launcher sets
+<code>moe_enable_deepep=True</code> and <code>use_fused_kernels=True</code>). verl itself is
+<em>not</em> installed in the base, which is why the Dockerfile bakes the repo.</p>
+
+<h3>4.3 Dependency delta &mdash; re-derived against this base, not copied</h3>
+
+<p>The modern image's Dockerfile adds three things. Only one of them is needed here, and the
+reasoning for the other two is worth keeping because it is exactly the kind of thing that gets
+cargo-culted across stacks.</p>
+
+<table>
+<tr><th>Dependency</th><th>Modern image</th><th>Here</th><th>Why</th></tr>
+<tr><td><code>math-verify</code></td><td>added</td><td class="ok">added</td>
+    <td><code>reward_function.py:43</code> hard-imports it and re-raises <code>ImportError</code>.
+    Established by importing the entire recipe chain in the bare base: it is the
+    <em>only</em> failure.</td></tr>
+<tr><td><code>nvidia-modelopt</code><br>(+<code>pulp</code>, <code>scipy&lt;1.17</code>)</td><td>added</td><td class="bad">not needed</td>
+    <td>The modern tree reaches <code>verl/models/mcore/bridge.py</code> (NVIDIA megatron-bridge),
+    which eagerly imports modelopt. Here the selector <code>vanilla_mbridge</code> defaults
+    <strong>True</strong> (<code>verl/workers/config/engine.py:125</code>) and the launcher does not
+    override it, so the import goes to <code>verl/models/mcore/mbridge.py</code> &rarr; the
+    <code>mbridge</code> pip package, already present at the 0.15.1 the code expects.
+    megatron-bridge is never installed or imported.</td></tr>
+<tr><td><code>cupy-cuda13x</code><br>(+<code>fastrlock</code>)</td><td>added</td><td class="bad">not needed</td>
+    <td>Required only by <code>verl/checkpoint_engine/nccl_checkpoint_engine.py</code>, which only
+    the fully-async recipe enables. This is the sync recipe. It would also be the wrong wheel
+    family &mdash; this base is CUDA 12.9, not 13.</td></tr>
+</table>
+
+<p>After the build the pinned set is intact: numpy 1.26.4, torch 2.9.0+cu129, vllm 0.12.0 all
+unchanged; math-verify 0.9.0 brought latex2sympy2_extended 1.11.0 and sympy 1.14.0, nothing else.</p>
+
+<h3>4.4 Build and push &mdash; one step, not two</h3>
+<p>This daemon uses the containerd image store, so a locally built image gets OCI media types and
+the sensecore registry rejects it with <code>manifest invalid</code>. Writing straight to the
+registry with <code>oci-mediatypes=false</code> is the fix:</p>
+
+<pre><code>cd /mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/tree
+docker buildx build --provenance=false \
+  --output=type=registry,oci-mediatypes=false \
+  -f ../Dockerfile.vespo-orig \
+  -t registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-orig-0801 .</code></pre>
+
+<p>The build context is the worktree, so <code>origin_ops/</code> itself &mdash; confs, logs, and a
+multi-terabyte checkpoint tree &mdash; sits outside it by construction.</p>
+
+<h2>5. What had to change, and why</h2>
+
+<p>The stated goal was to change run scripts only. That held for three of the four problems. The
+fourth made the run impossible and is flagged as an explicit exception.</p>
+
+<h3>5.1 F1 &mdash; MATH-500 has a grader ceiling of 78.4 %, not 100 %</h3>
+<p><code>reward_function.py:97</code> calls <code>parse(ground_truth)</code> on the <em>bare</em>
+answer-key string. <code>math_verify.parse()</code> is a LaTeX extractor: with no <code>$...$</code>
+delimiters it often returns nothing, or keeps only a leading number, and <code>verify()</code> then
+returns false <em>whatever the model wrote</em>.</p>
+
+<p>Measured by feeding the grader a perfect answer &mdash; the gold string itself inside
+<code>\boxed{}</code> &mdash; and counting items that still score zero:</p>
+
+<table>
+<tr><th>Benchmark</th><th>Items</th><th>Unwinnable</th><th>Achievable ceiling</th></tr>
+<tr><td>MATH-500</td><td>500</td><td class="bad">108 (21.6 %)</td><td class="bad">78.4 %</td></tr>
+<tr><td>aime_2024</td><td>30</td><td>0</td><td>100 %</td></tr>
+<tr><td>aime25</td><td>30</td><td>0</td><td>100 %</td></tr>
+<tr><td>amc23</td><td>40</td><td>0</td><td>100 %</td></tr>
+</table>
+
+<p>The failing shapes are square roots, fractions, complex numbers, coordinate pairs and words
+&mdash; all absent from AIME and AMC, whose answers are always integers, which is precisely why
+MATH-500 alone is affected: <code>'p - q'</code> and <code>'\sqrt{51}'</code> parse to nothing;
+<code>'3\sqrt{13}'</code>, <code>'6 - 5i'</code> and
+<code>'\left( 3, \frac{\pi}{2} \right)'</code> parse to just their leading number.</p>
+
+<p><strong>Consequence.</strong> The ported runs' plateau of 73.66 is
+<span>$73.66 / 78.4 = 94\,\%$</span> of everything the grader can award, and the paper's 84.8 sits
+<em>above</em> the ceiling &mdash; unreachable as measured. Wrapping the gold in <code>$...$</code>
+takes unwinnable from 108/500 to 0/500. <strong>Not applied</strong>: it would change the training
+reward too, not just the measurement, so it is a different experiment.</p>
+
+<h3>5.2 F3 &mdash; the published code cannot validate, in any configuration</h3>
+<p>The first attempt (<code>pt-c0eqi5nx</code>) trained four clean batches, then the first
+validation killed the driver:</p>
+
+<pre><code>recipe/vespo/code/trainer.py:381      val_metrics = self._validate()
+verl/trainer/ppo/ray_trainer.py:796    return self._val_metrics_update(...)
+verl/trainer/ppo/ray_trainer.py:824      if len(all_tool_call_counts) &gt; 0:
+NameError: name 'all_tool_call_counts' is not defined</code></pre>
+
+<p><code>all_tool_call_counts</code> and <code>all_total_tool_calls</code> are locals of
+<code>_validate()</code> (<code>:663-664</code>); <code>_val_metrics_update()</code> is a separate
+method that reads them as if they were in scope. There is <strong>no config escape</strong> &mdash;
+the only path that skips the method is <code>_validate(merged=True)</code>, and nothing ever passes
+<code>merged=True</code>. And it is VESPO's own bug: introduced by commit <code>057a38f0</code>,
+which is not an ancestor of <code>upstream/main</code>; upstream at the fork point has zero
+occurrences of the name in that file.</p>
+
+<p><span class="warn">This is the one code change.</span> Branch
+<code>orig/paper-protocol-0801-valfix</code>; the two names become parameters defaulting to empty,
+only the <code>_validate()</code> call site passes them, and
+<code>_merge_validation_results</code> keeps its four-argument form. 32 lines, 26 of them comment.
+<code>probe/valfix_test.py</code> proves the six-argument call emits
+<code>val-core/&lt;ds&gt;/acc/mean@32</code>, the four-argument call returns
+<strong>identical</strong> metrics, and passing tool data leaves the accuracy metrics
+<strong>byte-identical</strong> &mdash; so the fix cannot move a benchmark number.</p>
+
+<h3>5.3 F4 &mdash; vLLM downloads a vocab file at import time; the pods have no internet</h3>
+<p><code>vllm_async_server.py:75</code> calls <code>get_encoding()</code> at <em>module import</em>,
+which fetches the GPT-OSS &ldquo;harmony&rdquo; vocab from
+<code>openaipublic.blob.core.windows.net</code>. Every <code>vLLMHttpServer</code> actor failed to
+import and the job died in <code>init_workers</code>. The first attempt survived this only because
+of which nodes it happened to land on &mdash; which is why it is pinned rather than retried.</p>
+
+<p>Fix, configuration only: the Rust extension reads <code>TIKTOKEN_RS_CACHE_DIR</code>. The vocab
+was pre-fetched through the proxy into <code>origin_ops/tiktoken_cache/</code> and the variable set
+in the conf. Verified A/B in the image with <code>--network none</code>: with the cache the import
+succeeds; without it, the identical <code>HarmonyError</code>.</p>
+
+<h3>5.4 F2 &mdash; the trainer miscounts gradient steps by a factor of <span>$n$</span></h3>
+<p><code>trainer.py:103-114</code> computes</p>
+$$\mathrm{updates\_per\_batch} \;=\; \mathrm{ppo\_epochs} \times
+  \frac{\mathrm{train\_batch\_size} \times n}{\mathrm{ppo\_mini\_batch\_size}}
+  \;=\; 1 \times \frac{2048 \times 8}{256} \;=\; 64,$$
+<p>where <span>$n = 8$</span> is <code>rollout.n</code>, the number of samples drawn per prompt. But
+<code>ppo_mini_batch_size</code> is in <em>prompt</em> units on the driver; the worker multiplies it
+by <span>$n$</span> before splitting. The true count is</p>
+$$\mathrm{updates\_per\_batch} \;=\; \frac{\mathrm{train\_batch\_size}}{\mathrm{ppo\_mini\_batch\_size}}
+  \;=\; \frac{2048}{256} \;=\; 8,$$
+<p>which is the launcher's own <code>N</code>, the <code>N_8</code> in the experiment name, and the
+paper's <span>$N$</span>. The trainer's 64 is wrong by exactly <span>$n$</span>.</p>
+
+<p>Observed, not deduced: verl printed <code>Total training steps: 188</code>, the progress bar then
+read <code>1/12032</code>, and rollout batch 0 emitted <code>update_idx</code> 0&ndash;7. Since
+<code>is_last_step</code> compares against the inflated total while the counter advances 8 per
+batch, the run would have gone to 1504 batches (capped by the 874-batch dataloader) &mdash; about
+4.65&times; the paper's schedule.</p>
+
+<p>Fixed in the launcher alone by pre-dividing: batches run <span>$= \mathrm{TTS} \times 8$</span>,
+so <code>TOTAL_TRAINING_STEPS=24</code> gives 192 batches = 1536 gradient steps.
+(188 is unreachable: <span>$188/8 = 23.5$</span>.)</p>
+
+<h3>5.5 Why <code>gpu_memory_utilization=0.80</code> is safe here</h3>
+<p>Worth recording because the opposite was assumed at first. On the modern stack the fit loop
+calls <code>update_weights()</code>, which wakes the rollout engine and leaves it awake through
+validation and the save &mdash; vLLM holding ~117 GiB while the trainer needs ~50 GiB on a 139.8 GiB
+card. That is the well-documented save-time OOM, and the reason a lower utilization was staged.</p>
+
+<p>This stack has no such window. There is no <code>update_weights()</code> in the fit loop at all,
+and every generation &mdash; training <em>and</em> validation &mdash; goes through
+<code>AgentLoopManager.generate_sequences()</code>, which wakes the replicas on entry
+(<code>agent_loop.py:938</code>) and <strong>sleeps them again before returning</strong>
+(<code>:951</code>, a real vLLM <code>sleep(level=1)</code>). Nor is the validate-then-save order a
+fork regression: this tree's own upstream <code>RayPPOTrainer.fit()</code> validates at
+<code>ray_trainer.py:1766</code> and saves at <code>:1788</code>, the same order.</p>
+
+<p>Confirmed at scale: <span class="ok">zero OOMs</span> across 313 gradient steps and 10 saves.</p>
+
+<h2>6. The protocol, and where each value comes from</h2>
+<table>
+<tr><th>Setting</th><th>Value</th><th>Source</th></tr>
+<tr><td><code>data.train_batch_size</code></td><td>2048</td><td>VESPO original</td></tr>
+<tr><td><code>ppo_mini_batch_size</code></td><td>256 (<span>$N = 8$</span>)</td><td>VESPO original = paper</td></tr>
+<tr><td><code>rollout.n</code></td><td>8</td><td>VESPO original</td></tr>
+<tr><td><span>$(k,\lambda)$</span> for <span>$A&gt;0$</span> / <span>$A&lt;0$</span></td><td>(2.0, 3.0) / (3.0, 2.0)</td><td>VESPO original = paper</td></tr>
+<tr><td>max prompt / response</td><td>1024 / 15360</td><td>VESPO original</td></tr>
+<tr><td>TP / PP / EP / ETP</td><td>2 / 1 / 8 / 1</td><td>VESPO original</td></tr>
+<tr><td><code>lr</code>, <code>entropy_coeff</code>, KL</td><td>1e-6, 0, off</td><td>VESPO original</td></tr>
+<tr><td><code>val_kwargs.n</code></td><td class="warn">32</td><td>paper reports avg@32 for AIME (original script used 4)</td></tr>
+<tr><td>validation set</td><td class="warn">+MATH-500</td><td>paper evaluates it; original script omitted it</td></tr>
+<tr><td><code>test_freq</code> / <code>save_freq</code></td><td>4 / 4</td><td>test_freq is the original's own value; save_freq was 1 (~34 TiB in 3.5 h)</td></tr>
+<tr><td><code>total_training_steps</code></td><td class="warn">24 &rarr; 192 batches</td><td>&sect;5.4</td></tr>
+<tr><td><code>gpu_memory_utilization</code></td><td class="warn">0.80</td><td>&sect;5.5; matches the reference runs</td></tr>
+<tr><td><code>filter_overlong_prompts</code></td><td class="warn">False</td><td>data pre-filtered offline</td></tr>
+<tr><td><code>nnodes</code></td><td>8 (64 GPUs)</td><td>paper used 32 H20; node count measured algorithm-neutral</td></tr>
+</table>
+
+<p>The metric to read is verl's <code>val-core/&lt;ds&gt;/acc/mean@32</code> &mdash; a bare key, with
+no trailing <code>/mean</code>. That is the paper's avg@k. A regex requiring <code>/mean</code>
+silently matches <code>best@k</code> instead, which is best-of-<span>$k$</span> and systematically
+optimistic; that mistake once invalidated an entire benchmark comparison here.</p>
+
+<h2>7. Where it stands</h2>
+<table>
+<tr><th>Rollout batch</th><th>4</th><th>12</th><th>20</th><th>28</th><th>36</th><th>40</th><th>paper</th><th>ceiling</th></tr>
+<tr><td>MATH-500</td><td>63.3</td><td>65.8</td><td>68.2</td><td>70.7</td><td>70.8</td><td><strong>71.4</strong></td><td>84.8</td><td class="bad">78.4</td></tr>
+<tr><td>AMC23</td><td>63.3</td><td>66.6</td><td>75.5</td><td>77.7</td><td>77.6</td><td><strong>80.9</strong></td><td>91.4</td><td>100</td></tr>
+<tr><td>AIME24</td><td>23.5</td><td>26.6</td><td>30.7</td><td>34.7</td><td>36.2</td><td><strong>38.2</strong></td><td>59.6</td><td>100</td></tr>
+<tr><td>AIME25</td><td>9.4</td><td>11.9</td><td>22.5</td><td>25.6</td><td>27.0</td><td><strong>27.3</strong></td><td>44.3</td><td>100</td></tr>
+</table>
+
+<p>At 20 % of the schedule. MATH-500 is at <span>$71.4/78.4 = 91\,\%$</span> of the achievable
+ceiling and within 2.3 points of the ported reference's <em>final</em> 73.66. A flat stretch across
+batches 28&ndash;36 broke at batch 40, so it is not yet a plateau; the training reward
+(<code>critic/score/mean</code>) has drifted 0.559 &rarr; 0.628 over the same window.</p>
+
+<p><strong>Not yet an answer.</strong> The comparison point is rollout batch 188&ndash;192, and the
+run has ~50 h left at the current rate of roughly 150 s per gradient step (response length has grown
+from ~1100 to ~4800 tokens, which is where the slowdown comes from).</p>
+
+<h2>8. Reproducing this</h2>
+<pre><code>cd /mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin
+export PATH=/root/.sco/bin:$PATH
+
+# dry-run prints the resolved sco command and submits nothing
+bash origin_ops/submit.sh origin_ops/confs/vespo_orig_n8_valn32.conf
+bash origin_ops/submit.sh origin_ops/confs/vespo_orig_n8_valn32.conf --submit
+
+# watch: job state, log freshness, progress, curves, tripwires, disk
+bash origin_ops/wd_status.sh
+
+# checkpoints: max_ckpt_to_keep is NOT honoured by this stack
+python3 origin_ops/tools/ckpt_janitor.py --keep 3 \
+  --root origin_ops/checkpoints/vespo_experiments</code></pre>
+
+<p>Two operational notes worth carrying forward. <code>sco acp jobs list</code> intermittently
+blocks for minutes, and the status script then prints <code>(job not in list)</code> &mdash; that is
+the CLI, not the job; <strong>log freshness is the primary liveness signal</strong>. And the log
+contains binary blobs (a PFS host map written to stdout by the mount tooling), so plain
+<code>tail</code> renders as garbage; extract printable runs instead.</p>
+
+<script>mermaid.initialize(window.__mermaidConfig);</script>
+</body>
+</html>

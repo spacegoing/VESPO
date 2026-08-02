@@ -1,0 +1,89 @@
+# VESPO ORIGINAL image: the fork-point-era verl env image + VESPO's unported source baked in.
+#
+# WHY THIS EXISTS
+#   The rest of this project runs VESPO ported onto modern verl (image
+#   jd-ccr/verl:vespo-0729c, built on verlai/verl:vllm024.dev2). Those runs plateau on
+#   MATH-500 near 73-74 against a paper claim of 84.8. This image lets the ORIGINAL,
+#   unported tree (origin/main @ aa1f3045, 2026-02-12) run on the base image that code was
+#   actually written against, so the recipe can be tested independently of the migration.
+#
+# BASE TAG CHOICE — verlai/verl:vllm012.latest (published 2025-12-29, 14.2 GB compressed)
+#   * It is the newest stable "latest" published BEFORE the fork point
+#     (merge-base origin/main upstream/main = e1cd47b8, 2026-01-09).
+#   * It is the tag origin/main's own docker/README.md names for the vLLM family. VESPO runs
+#     vLLM + Megatron, so the sgl* family is irrelevant.
+#   * install.rst (at both e1cd47b8 and origin/main) names the older vllm011.latest
+#     (2025-11-18); docker/README.md is the newer of the two docs in the same tree.
+#   * It satisfies the tree's own pin: setup.py VLLM_REQUIRES = "vllm>=0.8.5,<=0.12.0", and
+#     this image ships vllm 0.12.0 — exactly at the ceiling. vllm015.dev (2026-02-06) would
+#     VIOLATE that pin, so the "closest to VESPO's HEAD date" tag is the wrong choice.
+#   Ordered fallbacks if something proves to need a post-fork build: vllm012.dev2 (2026-01-16),
+#   then vllm012.dev3 (2026-01-17).
+#
+# WHAT THE BASE ACTUALLY SHIPS (verified in-image, not assumed):
+#   Python 3.12.12, torch 2.9.0+cu129, CUDA 12.9, vllm 0.12.0, megatron-core 0.15.0,
+#   mbridge 0.15.1, transformer_engine 2.10.0, flash_attn 2.8.1, ray 2.52.1, numpy 1.26.4,
+#   tensordict 0.10.0, transformers 4.57.3, datasets 4.4.2, wandb 0.23.1.
+#   verl itself is NOT installed (WORKDIR=/), which is why we bake the repo below.
+#
+# DEPENDENCY DELTA vs the modern image — RE-DERIVED against THIS base, not copied.
+#   The modern Dockerfile.vespo adds three things. Only ONE of them is needed here:
+#
+#   * math-verify            NEEDED. recipe/vespo/code/reward_function.py:43 imports it and
+#                            re-raises ImportError with a hard message. Confirmed by importing
+#                            the whole recipe chain in the bare base image: every other module
+#                            (verl, ray_trainer, megatron_workers, models.mcore.mbridge,
+#                            core_algos, trainer, megatron_workers, reward_loop_prime,
+#                            main_ppo) imports clean; reward_function is the only failure.
+#
+#   * nvidia-modelopt        NOT needed on this stack. In the modern tree the megatron engine
+#     (+pulp, scipy<1.17)    reaches `from verl.models.mcore.bridge import AutoBridge`, i.e.
+#                            NVIDIA's megatron-bridge, which eagerly imports modelopt. Here the
+#                            selection is `vanilla_mbridge` (verl/workers/megatron_workers.py:168
+#                            and verl/workers/engine/megatron/transformer_impl.py:122), which
+#                            DEFAULTS TO TRUE (verl/workers/config/engine.py:125,
+#                            trainer/config/engine/megatron.yaml:81) and is not overridden by
+#                            the run script — so the import goes to verl/models/mcore/mbridge.py,
+#                            i.e. the `mbridge` pip package, which the base already has at the
+#                            0.15.1 the code expects. megatron-bridge is not installed and is
+#                            never imported. Installing modelopt here would be cargo-culting.
+#
+#   * cupy-cuda13x           NOT needed. It is required only by the NCCL checkpoint engine
+#     (+fastrlock)           (verl/checkpoint_engine/nccl_checkpoint_engine.py), which only the
+#                            fully-async recipe enables. This job is the SYNC recipe
+#                            (recipe/vespo/run/sync/), which never constructs a checkpoint
+#                            engine. It would also be the wrong wheel family: this base is
+#                            CUDA 12.9, not 13.
+#
+#   Everything else in requirements.txt (accelerate, datasets, hydra-core, ray[default], numpy,
+#   pyarrow, tensordict, transformers, wandb, tensorboard, ...) is already present in the base.
+#
+# BUILD + PUSH IN ONE STEP — do not `docker build` then `docker push`.
+#   This daemon uses the containerd image store, so a locally built image gets OCI media types
+#   and the sensecore registry rejects it with "manifest invalid". buildx writing straight to
+#   the registry with oci-mediatypes=false is the fix (proven on the vespo-0729* images):
+#
+#     cd /mnt/public_02/lichang93/jd_b200/vespo_dev/VESPO_origin/origin_ops/tree
+#     docker buildx build --provenance=false \
+#       --output=type=registry,oci-mediatypes=false \
+#       -f ../Dockerfile.vespo-orig \
+#       -t registry.cn-sh-01.sensecore.cn/jd-ccr/verl:vespo-orig-0801 .
+#
+#   Build context = origin_ops/tree (the pristine aa1f3045 worktree). origin_ops/ itself —
+#   confs, sco logs, the multi-TiB checkpoint tree — is OUTSIDE that context by construction.
+FROM verlai/verl:vllm012.latest
+
+# --no-deps: keep the image's pinned package set untouched; the repo contributes the verl +
+# recipe packages only. --no-build-isolation: use the image's setuptools rather than fetching
+# build deps from PyPI. Note this is only a fallback import path — at run time ray ships the
+# working-dir tree and puts it AHEAD of /opt/VESPO_origin on sys.path, exactly as the reference
+# runs do, so the code that executes is whatever the worktree holds at submit time.
+COPY . /opt/VESPO_origin
+RUN pip install --no-deps --no-build-isolation -e /opt/VESPO_origin
+
+# The single genuine gap (see the audit above). Tsinghua PyPI mirror: this is a China box and
+# pypi.org is not reachable without the proxy. latex2sympy2_extended + sympy come with it as
+# real dependencies of math-verify, so this one is NOT --no-deps.
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple math-verify
+
+WORKDIR /opt/VESPO_origin
